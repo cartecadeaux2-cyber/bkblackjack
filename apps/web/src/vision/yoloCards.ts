@@ -182,58 +182,59 @@ export class YoloCardModel {
     const all: YoloCardHit[] = [];
     try {
       for (const { zone, rect } of zones) {
-        // Slight pad so cards near zone edges keep index corners in the crop
-        const edgePadX = Math.max(12, Math.round(rect.w * 0.1));
-        const edgePadY = Math.max(12, Math.round(rect.h * 0.1));
-        const roi = clampRect(
-          {
-            x: rect.x - edgePadX,
-            y: rect.y - edgePadY,
-            w: rect.w + edgePadX * 2,
-            h: rect.h + edgePadY * 2,
-          },
-          frame.width,
-          frame.height,
-        );
-        if (roi.w < 16 || roi.h < 16) continue;
-        const crop = cropImageData(frame, roi);
-        const roiMean = meanLuma(crop, {
-          x: 0,
-          y: 0,
-          w: crop.width,
-          h: crop.height,
-        });
-        const { tensor, scale, padX, padY } = letterboxToTensor(
-          this.ort,
-          crop,
-          this.inputSize,
-        );
-        const inputName = this.session.inputNames[0];
-        const out = await this.session.run({ [inputName]: tensor });
-        const outName = this.session.outputNames[0];
-        const data = out[outName].data as Float32Array;
-        const dims = out[outName].dims;
-        const { hits, maxScore, rawCount } = parseYoloV8(
-          data,
-          dims,
-          this.confThr,
-          crop.width,
-          crop.height,
-          scale,
-          padX,
-          padY,
-          zone,
-          roi,
-        );
-        debug.rawMaxScore = Math.max(debug.rawMaxScore, maxScore);
-        debug.hitsBeforeNms += rawCount;
+        // P1/P2/P3: unchanged single padded crop.
+        // DEALER only: overlapping tiles so the FULL calibrated ROI is scanned
+        // at usable scale (wide banque letterbox was shrinking edge cards).
+        const rois = zoneInferenceRois(zone, rect, frame.width, frame.height);
+        let zoneHits = 0;
+        let zoneMax = 0;
+        let zoneLuma = 0;
+        let lumaN = 0;
+        for (const roi of rois) {
+          if (roi.w < 16 || roi.h < 16) continue;
+          const crop = cropImageData(frame, roi);
+          const roiMean = meanLuma(crop, {
+            x: 0,
+            y: 0,
+            w: crop.width,
+            h: crop.height,
+          });
+          zoneLuma += roiMean;
+          lumaN += 1;
+          const { tensor, scale, padX, padY } = letterboxToTensor(
+            this.ort,
+            crop,
+            this.inputSize,
+          );
+          const inputName = this.session.inputNames[0];
+          const out = await this.session.run({ [inputName]: tensor });
+          const outName = this.session.outputNames[0];
+          const data = out[outName].data as Float32Array;
+          const dims = out[outName].dims;
+          const { hits, maxScore, rawCount } = parseYoloV8(
+            data,
+            dims,
+            this.confThr,
+            crop.width,
+            crop.height,
+            scale,
+            padX,
+            padY,
+            zone,
+            roi,
+          );
+          zoneMax = Math.max(zoneMax, maxScore);
+          zoneHits += hits.length;
+          debug.rawMaxScore = Math.max(debug.rawMaxScore, maxScore);
+          debug.hitsBeforeNms += rawCount;
+          all.push(...hits);
+        }
         debug.perRoi.push({
           zone,
-          meanLuma: Math.round(roiMean * 10) / 10,
-          maxScore: Math.round(maxScore * 1000) / 1000,
-          hits: hits.length,
+          meanLuma: Math.round((lumaN ? zoneLuma / lumaN : 0) * 10) / 10,
+          maxScore: Math.round(zoneMax * 1000) / 1000,
+          hits: zoneHits,
         });
-        all.push(...hits);
       }
     } catch (e) {
       debug.error = e instanceof Error ? e.message : String(e);
@@ -273,6 +274,69 @@ function clampRect(r: Rect, w: number, h: number): Rect {
   const x2 = Math.min(w, Math.ceil(r.x + r.w));
   const y2 = Math.min(h, Math.ceil(r.y + r.h));
   return { x, y, w: Math.max(0, x2 - x), h: Math.max(0, y2 - y) };
+}
+
+/** Same edge pad as before — used for P1/P2/P3 and compact banque. */
+function paddedZoneRoi(rect: Rect, frameW: number, frameH: number): Rect {
+  const edgePadX = Math.max(12, Math.round(rect.w * 0.1));
+  const edgePadY = Math.max(12, Math.round(rect.h * 0.1));
+  return clampRect(
+    {
+      x: rect.x - edgePadX,
+      y: rect.y - edgePadY,
+      w: rect.w + edgePadX * 2,
+      h: rect.h + edgePadY * 2,
+    },
+    frameW,
+    frameH,
+  );
+}
+
+/**
+ * Inference ROIs for a zone. Calibration rect is NEVER shrunk.
+ * DEALER (wide): overlapping tiles covering the full existing ROI.
+ * Players: single padded crop (unchanged).
+ */
+function zoneInferenceRois(
+  zone: ZoneId,
+  rect: Rect,
+  frameW: number,
+  frameH: number,
+): Rect[] {
+  if (zone !== 'DEALER') {
+    return [paddedZoneRoi(rect, frameW, frameH)];
+  }
+
+  // Keep full banque height; tile along the long axis only when wide.
+  const aspect = rect.w / Math.max(1, rect.h);
+  if (aspect <= 1.55) {
+    return [paddedZoneRoi(rect, frameW, frameH)];
+  }
+
+  // Tile width ≈ zone height * 1.45 so letterbox keeps cards large; 30% overlap.
+  const tileW = Math.max(Math.round(rect.h * 1.45), Math.round(rect.w / 3));
+  const step = Math.max(16, Math.round(tileW * 0.7));
+  const tiles: Rect[] = [];
+  for (let x = rect.x; x < rect.x + rect.w - 8; x += step) {
+    const w = Math.min(tileW, rect.x + rect.w - x);
+    tiles.push(
+      clampRect({ x, y: rect.y, w, h: rect.h }, frameW, frameH),
+    );
+    if (x + w >= rect.x + rect.w - 1) break;
+  }
+  // Guarantee the right edge of the calibrated ROI is covered
+  const last = tiles[tiles.length - 1];
+  if (!last || last.x + last.w < rect.x + rect.w - 2) {
+    const w = Math.min(tileW, rect.w);
+    tiles.push(
+      clampRect(
+        { x: rect.x + rect.w - w, y: rect.y, w, h: rect.h },
+        frameW,
+        frameH,
+      ),
+    );
+  }
+  return tiles.length ? tiles : [paddedZoneRoi(rect, frameW, frameH)];
 }
 
 function cropImageData(frame: ImageData, roi: Rect): ImageData {

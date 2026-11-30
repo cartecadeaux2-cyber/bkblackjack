@@ -10,7 +10,7 @@ import {
   type Rect,
 } from '@bk/vision';
 import { useSessionSocket } from '../hooks/useSessionSocket';
-import { clearVisionZone, type VisionZoneKey } from '../vision/visionApi';
+import { type VisionZoneKey } from '../vision/visionApi';
 import { YoloZoneIdentity } from '../vision/yoloZoneIdentity';
 import { prettyCardCode } from '../vision/yoloCards';
 
@@ -339,23 +339,22 @@ export function CameraPage() {
 
   const onLocalClear = useCallback(
     async (zone: ZoneKey) => {
-      // Only called after tracker confirmed ABSENT
+      // Presence ABSENT (arm/occlusion) ≠ physical remove from blackjack.
+      // Keep confirmed card instances + engine hand; only refresh UI.
       presenceLocked.current[zone] = false;
-      yoloIdRef.current.clearZone(zone);
       logPresence(zone, 'EMPTY');
+      const kept = yoloIdRef.current.view(zone);
+      const hasCards = kept.codes.length > 0;
       setZoneUi((p) => ({
         ...p,
-        [zone]: { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' },
+        [zone]: {
+          phase: hasCards ? 'PRESENT' : 'ABSENT',
+          label: hasCards ? 'CARD PRESENT' : 'EMPTY',
+          cards: hasCards ? kept.display : 'EMPTY',
+        },
       }));
-      if (phaseRef.current === 'GAME_RUNNING') {
-        try {
-          await clearVisionZone(sessionId.toUpperCase(), zone);
-        } catch {
-          /* ignore */
-        }
-      }
     },
-    [sessionId, logPresence],
+    [logPresence],
   );
 
   // Camera loop

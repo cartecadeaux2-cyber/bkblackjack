@@ -1,11 +1,7 @@
 import type { ZoneId } from '@bk/shared';
 import type { Rect } from '@bk/vision';
 import { YoloCardModel, prettyCardCode, type YoloCardHit } from './yoloCards';
-import {
-  removeDetectedCard,
-  submitCardIdentified,
-  type VisionZoneKey,
-} from './visionApi';
+import { submitCardIdentified, type VisionZoneKey } from './visionApi';
 
 type ZoneKey = VisionZoneKey;
 
@@ -65,8 +61,6 @@ export interface YoloIdentityConfig {
   mediumConfMax: number;
   /** Frames without a matching bbox before vision drops an unconfirmed instance */
   removeAfterMisses: number;
-  /** Confirmed/injected cards tolerate more misses before physical remove */
-  removeAfterMissesLocked: number;
 }
 
 const DEFAULTS: YoloIdentityConfig = {
@@ -81,7 +75,6 @@ const DEFAULTS: YoloIdentityConfig = {
   mediumExtraHits: 2,
   mediumConfMax: 0.55,
   removeAfterMisses: 5,
-  removeAfterMissesLocked: 12,
 };
 
 /**
@@ -140,8 +133,12 @@ export class YoloZoneIdentity {
     if (!t || !t.instances.length) {
       return { phase: 'EMPTY', display: '…', codes: [] };
     }
+    // Confirmed cards stay visible even while temporarily occluded
     const live = t.instances.filter(
-      (i) => i.missStreak < this.missLimit(i),
+      (i) =>
+        i.confirmedLabel ||
+        i.injected ||
+        i.missStreak < this.cfg.removeAfterMisses,
     );
     const codes = live
       .filter((i) => i.confirmedLabel)
@@ -190,12 +187,6 @@ export class YoloZoneIdentity {
         this.busy = false;
       },
     );
-  }
-
-  private missLimit(inst: CardInstance): number {
-    return inst.injected || inst.confirmedLabel
-      ? this.cfg.removeAfterMissesLocked
-      : this.cfg.removeAfterMisses;
   }
 
   private trackOf(zone: ZoneKey): ZoneTrack {
@@ -440,24 +431,22 @@ export class YoloZoneIdentity {
         matched.add(inst.id);
       }
 
-      // Drop vanished — confirmed tolerate longer; then uninject so re-place works
+      // Unconfirmed only: drop after misses.
+      // Confirmed/injected: TEMPORARILY_NOT_VISIBLE — never uninject on occlusion.
       const vanished = t.instances.filter(
-        (i) => i.missStreak >= this.missLimit(i),
+        (i) =>
+          !i.confirmedLabel &&
+          !i.injected &&
+          i.missStreak >= this.cfg.removeAfterMisses,
       );
-      t.instances = t.instances.filter(
-        (i) => i.missStreak < this.missLimit(i),
-      );
-      for (const inst of vanished) {
-        if (inst.injected && inst.confirmedLabel) {
-          this.uninject(sessionId, zone, inst.confirmedLabel);
-        }
-      }
+      t.instances = t.instances.filter((i) => {
+        if (i.confirmedLabel || i.injected) return true;
+        return i.missStreak < this.cfg.removeAfterMisses;
+      });
 
       let confirmedNew: string | null = null;
       let phaseChanged = false;
-      if (vanished.some((i) => i.injected && i.confirmedLabel)) {
-        phaseChanged = true;
-      }
+      if (vanished.length) phaseChanged = true;
 
       for (const inst of t.instances) {
         // Never re-decide a confirmed card (anti 8♠→9♠ flicker)
@@ -611,11 +600,6 @@ export class YoloZoneIdentity {
     );
   }
 
-  private uninject(sessionId: string, zone: ZoneKey, label: string): void {
-    const parsed = parseCode(label);
-    if (!parsed) return;
-    void removeDetectedCard(sessionId.toUpperCase(), zone, parsed);
-  }
 }
 
 function parseCode(
