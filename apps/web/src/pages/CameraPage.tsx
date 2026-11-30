@@ -53,7 +53,7 @@ const STABILIZE_MS = 20;
 const ID_SAMPLE_GAP_MS = 16;
 const ID_SAMPLES = 2;
 /** Hard cap: never stay IDENTIFYING longer than this */
-const ID_TIMEOUT_MS = 750;
+const ID_TIMEOUT_MS = 1000;
 /** One Gemini fallback attempt max per placement (async, non-blocking) */
 const ID_MAX_GEMINI = 1;
 
@@ -66,6 +66,41 @@ interface ZoneUi {
   phase: PresencePhase | 'EMPTY';
   label: string;
   cards: string;
+}
+
+/** One-shot identification diagnostic (visible crops + raw response) */
+interface IdDebugSnap {
+  zone: ZoneKey;
+  cameraW: number;
+  cameraH: number;
+  zoneW: number;
+  zoneH: number;
+  zoneUrl: string;
+  cardW: number;
+  cardH: number;
+  cardUrl: string;
+  cardTight: boolean;
+  idInputW: number;
+  idInputH: number;
+  idInputUrl: string;
+  expected: string;
+  detected: string;
+  confidence: number;
+  latencyMs: number;
+  model: string;
+  http: string;
+  raw: string;
+  status: 'idle' | 'running' | 'ok' | 'failed';
+}
+
+function imageDataToDataUrl(img: ImageData, quality = 0.92): string {
+  const c = document.createElement('canvas');
+  c.width = img.width;
+  c.height = img.height;
+  const ctx = c.getContext('2d');
+  if (!ctx) return '';
+  ctx.putImageData(img, 0, 0);
+  return c.toDataURL('image/jpeg', quality);
 }
 
 function storageKey(sessionId: string) {
@@ -120,6 +155,10 @@ export function CameraPage() {
   const [zoneUi, setZoneUi] = useState<Partial<Record<ZoneKey, ZoneUi>>>({});
   const [presenceLog, setPresenceLog] = useState<string[]>([]);
   const [idPerf, setIdPerf] = useState<string>('');
+  const [idDebug, setIdDebug] = useState<IdDebugSnap | null>(null);
+  const [testZone, setTestZone] = useState<ZoneKey>('PLAYER_1');
+  const [testExpected, setTestExpected] = useState('D♣');
+  const [testBusy, setTestBusy] = useState(false);
   const [analyzing, setAnalyzing] = useState<ZoneKey | null>(null);
   const [fps, setFps] = useState(0);
   const [localVisionOk, setLocalVisionOk] = useState(true);
@@ -348,6 +387,192 @@ export function CameraPage() {
     [pushPresenceLog],
   );
 
+  /**
+   * DIAGNOSTIC ONLY — one crop → one identify → show images + raw result.
+   * Does not touch presence / anti-flicker / game loop.
+   */
+  const runTestCard = useCallback(async () => {
+    const canvas = canvasRef.current;
+    const rect = zonesRef.current[testZone];
+    if (!canvas || !rect) {
+      setDiag('TEST CARD: zone ou caméra manquante');
+      return;
+    }
+    if (testBusy) return;
+    setTestBusy(true);
+    const t0 = performance.now();
+
+    const zoneImg = canvasRectToImageData(canvas, rect);
+    const crop = extractCardCrop(zoneImg); // HQ crop for diagnostic visibility
+    const cardImg = crop.image;
+    const zoneUrl = imageDataToDataUrl(zoneImg);
+    const cardUrl = imageDataToDataUrl(cardImg);
+    const idInputUrl = cardUrl;
+
+    const base: IdDebugSnap = {
+      zone: testZone,
+      cameraW: canvas.width,
+      cameraH: canvas.height,
+      zoneW: zoneImg.width,
+      zoneH: zoneImg.height,
+      zoneUrl,
+      cardW: cardImg.width,
+      cardH: cardImg.height,
+      cardUrl,
+      cardTight: crop.tight,
+      idInputW: cardImg.width,
+      idInputH: cardImg.height,
+      idInputUrl,
+      expected: testExpected,
+      detected: '…',
+      confidence: 0,
+      latencyMs: 0,
+      model: '—',
+      http: '—',
+      raw: '',
+      status: 'running',
+    };
+    setIdDebug(base);
+    setDiag(
+      `TEST ${ZONE_LABEL[testZone]} CAMERA ${canvas.width}x${canvas.height} · ZONE ${zoneImg.width}x${zoneImg.height} · CARD ${cardImg.width}x${cardImg.height}`,
+    );
+
+    try {
+      // 1) Local once
+      const local = localRecRef.current.recognize(cardImg);
+      if (local.status === 'identified' && local.code) {
+        const pretty = local.code
+          .replace(/S$/, '♠')
+          .replace(/H$/, '♥')
+          .replace(/D$/, '♦')
+          .replace(/C$/, '♣');
+        const latencyMs = Math.round(performance.now() - t0);
+        setIdDebug({
+          ...base,
+          detected: pretty,
+          confidence: local.confidence,
+          latencyMs,
+          model: 'local',
+          http: 'n/a',
+          raw: JSON.stringify(local, null, 2),
+          status: 'ok',
+        });
+        setIdPerf(
+          `${ZONE_LABEL[testZone]} TEST LOCAL ${pretty} conf=${local.confidence.toFixed(2)} · ${latencyMs}ms`,
+        );
+        return;
+      }
+
+      // 2) One Gemini call (no retry)
+      if (quotaRef.current || !geminiOk) {
+        const latencyMs = Math.round(performance.now() - t0);
+        setIdDebug({
+          ...base,
+          detected: 'IDENTITY_UNKNOWN',
+          confidence: local.confidence,
+          latencyMs,
+          model: 'local→gemini skipped',
+          http: quotaRef.current ? 'quota' : 'offline',
+          raw: JSON.stringify({ local, reason: 'gemini unavailable' }, null, 2),
+          status: 'failed',
+        });
+        setIdPerf(`${ZONE_LABEL[testZone]} TEST FAILED — Gemini unavailable`);
+        return;
+      }
+
+      const b64 = imageDataToHqJpegBase64(cardImg, 0.95, 480);
+      if (!b64) {
+        setIdDebug({
+          ...base,
+          detected: 'IDENTITY_UNKNOWN',
+          latencyMs: Math.round(performance.now() - t0),
+          model: 'encode-fail',
+          http: 'n/a',
+          raw: 'JPEG encode failed',
+          status: 'failed',
+        });
+        return;
+      }
+
+      try {
+        const out = await analyzeZoneCrop(
+          sessionId.toUpperCase(),
+          testZone,
+          b64,
+          'image/jpeg',
+        );
+        const latencyMs = Math.round(performance.now() - t0);
+        const c0 = out.result.cards[0];
+        const conf = c0?.confidence || out.result.confidence || 0;
+        const rawText = JSON.stringify(
+          {
+            result: out.result,
+            raw: out.result.raw,
+            skipped: out.skipped,
+            reason: out.reason,
+          },
+          null,
+          2,
+        );
+        if (c0?.code && conf >= 0.5) {
+          const pretty = c0.code
+            .replace(/S$/, '♠')
+            .replace(/H$/, '♥')
+            .replace(/D$/, '♦')
+            .replace(/C$/, '♣');
+          setIdDebug({
+            ...base,
+            detected: pretty,
+            confidence: conf,
+            latencyMs,
+            model: `${out.result.provider}/${out.result.model}`,
+            http: '200',
+            raw: rawText,
+            status: 'ok',
+          });
+          setIdPerf(
+            `${ZONE_LABEL[testZone]} TEST GEMINI ${pretty} · ${latencyMs}ms`,
+          );
+        } else {
+          setIdDebug({
+            ...base,
+            detected: 'IDENTIFICATION FAILED',
+            confidence: conf,
+            latencyMs,
+            model: `${out.result.provider}/${out.result.model}`,
+            http: out.skipped ? `skipped:${out.reason}` : '200',
+            raw: rawText,
+            status: 'failed',
+          });
+          setIdPerf(
+            `${ZONE_LABEL[testZone]} TEST FAILED status=${out.result.status} · ${latencyMs}ms`,
+          );
+        }
+      } catch (e) {
+        const err = e as Error & { httpStatus?: number };
+        const latencyMs = Math.round(performance.now() - t0);
+        const msg = String(err.message || e);
+        if (/429|QUOTA/i.test(msg)) {
+          quotaRef.current = true;
+          setGeminiOk(false);
+        }
+        setIdDebug({
+          ...base,
+          detected: 'IDENTIFICATION FAILED',
+          confidence: 0,
+          latencyMs,
+          model: 'gemini',
+          http: String(err.httpStatus || (/429/.test(msg) ? 429 : /503/.test(msg) ? 503 : 'err')),
+          raw: msg.slice(0, 800),
+          status: 'failed',
+        });
+        setIdPerf(`${ZONE_LABEL[testZone]} TEST HTTP ERR · ${latencyMs}ms`);
+      }
+    } finally {
+      setTestBusy(false);
+    }
+  }, [testZone, testExpected, testBusy, sessionId, geminiOk]);
+
   const commitIdentity = useCallback(
     async (
       zone: ZoneKey,
@@ -469,6 +694,34 @@ export function CameraPage() {
           const crop = extractCardCrop(zoneImg, { fast: true });
           cropMs += performance.now() - tc;
           const cardImg = crop.image;
+          // Diagnostic: show exact crops used (first sample)
+          if (sample === 0) {
+            const zoneUrl = imageDataToDataUrl(zoneImg, 0.85);
+            const cardUrl = imageDataToDataUrl(cardImg, 0.9);
+            setIdDebug({
+              zone,
+              cameraW: canvas.width,
+              cameraH: canvas.height,
+              zoneW: zoneImg.width,
+              zoneH: zoneImg.height,
+              zoneUrl,
+              cardW: cardImg.width,
+              cardH: cardImg.height,
+              cardUrl,
+              cardTight: crop.tight,
+              idInputW: cardImg.width,
+              idInputH: cardImg.height,
+              idInputUrl: cardUrl,
+              expected: testExpected,
+              detected: 'IDENTIFYING',
+              confidence: 0,
+              latencyMs: 0,
+              model: 'local',
+              http: '—',
+              raw: '',
+              status: 'running',
+            });
+          }
           const sharp = imageSharpness(cardImg);
           if (sample === 0 || sharp > bestSharp) {
             bestSharp = sharp;
@@ -508,8 +761,29 @@ export function CameraPage() {
         if (committedCode) {
           window.clearTimeout(timeoutId);
           const total = Math.round(performance.now() - t0);
+          const pretty = committedCode
+            .replace(/S$/, '♠')
+            .replace(/H$/, '♥')
+            .replace(/D$/, '♦')
+            .replace(/C$/, '♣');
           setIdPerf(
             `${ZONE_LABEL[zone]} CROP ${Math.round(cropMs)}ms · LOCAL ${Math.round(localMs)}ms · ${committedCode} · TOTAL ${total}ms`,
+          );
+          setIdDebug((prev) =>
+            prev && prev.zone === zone
+              ? {
+                  ...prev,
+                  detected: pretty,
+                  confidence: committedConf,
+                  latencyMs: total,
+                  model: 'local',
+                  status: 'ok',
+                  raw: JSON.stringify({
+                    code: committedCode,
+                    confidence: committedConf,
+                  }),
+                }
+              : prev,
           );
           await commitIdentity(zone, committedCode, committedConf, false, 'local');
           return;
@@ -529,6 +803,18 @@ export function CameraPage() {
         }));
         setAnalyzing((a) => (a === zone ? null : a));
         setDiag(`${ZONE_LABEL[zone]} CARD PRESENT · IDENTITY UNKNOWN`);
+        setIdDebug((prev) =>
+          prev && prev.zone === zone
+            ? {
+                ...prev,
+                detected: 'IDENTITY_UNKNOWN',
+                latencyMs: localTotal,
+                model: 'local',
+                status: 'failed',
+                raw: 'local unknown — see Gemini async if triggered',
+              }
+            : prev,
+        );
 
         // ——— GEMINI FALLBACK (async, non-blocking) — 1 shot ———
         const geminiAttempt = idAttempts.current[zone] ?? 0;
@@ -571,9 +857,28 @@ export function CameraPage() {
               const c0 = out.result.cards[0];
               const conf = c0?.confidence || out.result.confidence || 0;
               if (c0?.code && conf >= 0.55) {
+                const pretty = c0.code
+                  .replace(/S$/, '♠')
+                  .replace(/H$/, '♥')
+                  .replace(/D$/, '♦')
+                  .replace(/C$/, '♣');
                 logIdentity(zone, `GEMINI RESULT = ${c0.code}`);
                 setIdPerf(
                   `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI ${geminiMs}ms · ${c0.code} · TOTAL ${localTotal + geminiMs}ms`,
+                );
+                setIdDebug((prev) =>
+                  prev && prev.zone === zone
+                    ? {
+                        ...prev,
+                        detected: pretty,
+                        confidence: conf,
+                        latencyMs: localTotal + geminiMs,
+                        model: `${out.result.provider}/${out.result.model}`,
+                        http: '200',
+                        raw: JSON.stringify(out.result.raw ?? out.result, null, 2),
+                        status: 'ok',
+                      }
+                    : prev,
                 );
                 await commitIdentity(
                   zone,
@@ -587,9 +892,24 @@ export function CameraPage() {
                 setIdPerf(
                   `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI ${geminiMs}ms no-card · TOTAL ${localTotal + geminiMs}ms`,
                 );
+                setIdDebug((prev) =>
+                  prev && prev.zone === zone
+                    ? {
+                        ...prev,
+                        detected: 'IDENTIFICATION FAILED',
+                        confidence: conf,
+                        latencyMs: localTotal + geminiMs,
+                        model: `${out.result.provider}/${out.result.model}`,
+                        http: '200',
+                        raw: JSON.stringify(out.result.raw ?? out.result, null, 2),
+                        status: 'failed',
+                      }
+                    : prev,
+                );
               }
             } catch (e) {
-              const msg = String((e as Error).message || e);
+              const err = e as Error & { httpStatus?: number };
+              const msg = String(err.message || e);
               if (/429|QUOTA/i.test(msg)) {
                 quotaRef.current = true;
                 setGeminiOk(false);
@@ -601,6 +921,22 @@ export function CameraPage() {
               }
               setIdPerf(
                 `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI fail · presence kept`,
+              );
+              setIdDebug((prev) =>
+                prev && prev.zone === zone
+                  ? {
+                      ...prev,
+                      detected: 'IDENTIFICATION FAILED',
+                      latencyMs: localTotal + Math.round(performance.now() - tg0),
+                      model: 'gemini',
+                      http: String(
+                        err.httpStatus ||
+                          (/429/.test(msg) ? 429 : /503/.test(msg) ? 503 : 'err'),
+                      ),
+                      raw: msg.slice(0, 800),
+                      status: 'failed',
+                    }
+                  : prev,
               );
             }
           })();
@@ -618,7 +954,7 @@ export function CameraPage() {
         }
       }
     },
-    [sessionId, geminiOk, logIdentity, commitIdentity],
+    [sessionId, geminiOk, logIdentity, commitIdentity, testExpected],
   );
 
   useEffect(() => {
@@ -1027,6 +1363,162 @@ export function CameraPage() {
         >
           {idPerf}
         </p>
+      )}
+
+      {/* ——— DIAGNOSTIC: crops + TEST CARD (one-shot) ——— */}
+      {(inGame || locked) && running && (
+        <div
+          style={{
+            display: 'grid',
+            gap: 8,
+            padding: '0.65rem',
+            background: 'rgba(0,0,0,0.4)',
+            borderRadius: 10,
+            border: '1px solid rgba(212,181,106,0.35)',
+          }}
+        >
+          <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
+            DIAGNOSTIC IDENTIFICATION
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <select
+              value={testZone}
+              onChange={(e) => setTestZone(e.target.value as ZoneKey)}
+              style={{ padding: '0.35rem 0.5rem', borderRadius: 6 }}
+            >
+              {ZONE_ORDER.map((z) => (
+                <option key={z} value={z}>
+                  {ZONE_LABEL[z]}
+                </option>
+              ))}
+            </select>
+            <label style={{ fontSize: '0.8rem', display: 'flex', gap: 4, alignItems: 'center' }}>
+              EXPECTED
+              <input
+                value={testExpected}
+                onChange={(e) => setTestExpected(e.target.value)}
+                style={{ width: 56, padding: '0.3rem', borderRadius: 6 }}
+              />
+            </label>
+            <button
+              className="btn btn-primary"
+              disabled={testBusy || !zones[testZone]}
+              onClick={() => void runTestCard()}
+            >
+              {testBusy ? 'TEST…' : 'TEST CARD'}
+            </button>
+          </div>
+
+          {idDebug && (
+            <>
+              <div
+                style={{
+                  fontFamily: 'ui-monospace, Consolas, monospace',
+                  fontSize: '0.75rem',
+                  lineHeight: 1.4,
+                }}
+              >
+                <div>
+                  CAMERA: {idDebug.cameraW}x{idDebug.cameraH}
+                </div>
+                <div>
+                  ZONE {ZONE_LABEL[idDebug.zone]}: {idDebug.zoneW}x{idDebug.zoneH}
+                </div>
+                <div>
+                  CARD CROP: {idDebug.cardW}x{idDebug.cardH} tight={String(idDebug.cardTight)}
+                </div>
+                <div>
+                  ID INPUT: {idDebug.idInputW}x{idDebug.idInputH}
+                </div>
+                <div>EXPECTED: {idDebug.expected}</div>
+                <div>
+                  DETECTED:{' '}
+                  <strong style={{ color: idDebug.status === 'ok' ? '#7dcea0' : '#f0a0a0' }}>
+                    {idDebug.detected}
+                  </strong>
+                </div>
+                <div>CONFIDENCE: {idDebug.confidence.toFixed(2)}</div>
+                <div>LATENCY: {idDebug.latencyMs} ms</div>
+                <div>MODEL: {idDebug.model}</div>
+                <div>HTTP: {idDebug.http}</div>
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+                  gap: 8,
+                }}
+              >
+                <figure style={{ margin: 0 }}>
+                  <figcaption style={{ fontSize: '0.7rem', marginBottom: 4 }}>
+                    ZONE CROP {idDebug.zoneW}x{idDebug.zoneH}
+                  </figcaption>
+                  <img
+                    src={idDebug.zoneUrl}
+                    alt="zone crop"
+                    style={{
+                      width: '100%',
+                      maxHeight: 160,
+                      objectFit: 'contain',
+                      background: '#111',
+                      borderRadius: 6,
+                    }}
+                  />
+                </figure>
+                <figure style={{ margin: 0 }}>
+                  <figcaption style={{ fontSize: '0.7rem', marginBottom: 4 }}>
+                    CARD CROP {idDebug.cardW}x{idDebug.cardH}
+                  </figcaption>
+                  <img
+                    src={idDebug.cardUrl}
+                    alt="card crop"
+                    style={{
+                      width: '100%',
+                      maxHeight: 160,
+                      objectFit: 'contain',
+                      background: '#111',
+                      borderRadius: 6,
+                    }}
+                  />
+                </figure>
+                <figure style={{ margin: 0 }}>
+                  <figcaption style={{ fontSize: '0.7rem', marginBottom: 4 }}>
+                    ID INPUT {idDebug.idInputW}x{idDebug.idInputH}
+                  </figcaption>
+                  <img
+                    src={idDebug.idInputUrl}
+                    alt="id input"
+                    style={{
+                      width: '100%',
+                      maxHeight: 160,
+                      objectFit: 'contain',
+                      background: '#111',
+                      borderRadius: 6,
+                    }}
+                  />
+                </figure>
+              </div>
+              {idDebug.raw && (
+                <pre
+                  style={{
+                    margin: 0,
+                    padding: '0.5rem',
+                    fontSize: '0.68rem',
+                    maxHeight: 160,
+                    overflow: 'auto',
+                    background: 'rgba(0,0,0,0.45)',
+                    borderRadius: 6,
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  RAW RESPONSE:{'\n'}
+                  {idDebug.raw}
+                </pre>
+              )}
+            </>
+          )}
+        </div>
       )}
 
       {inGame && presenceLog.length > 0 && (

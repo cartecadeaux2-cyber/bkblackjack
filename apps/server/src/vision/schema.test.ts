@@ -29,6 +29,17 @@ describe('vision schema', () => {
     expect(r.status).toBe('empty');
   });
 
+  it('accepts flat rank/suit JSON', () => {
+    const r = parseVisionJson(
+      JSON.stringify({ rank: 'Q', suit: 'CLUBS', confidence: 0.96 }),
+      'PLAYER_1',
+      't',
+      't',
+    );
+    expect(r.cards[0].code).toBe('QC');
+    expect(r.status).toBe('cards');
+  });
+
   it('maps French Dame D + clubs → QC', () => {
     const r = parseVisionJson(
       JSON.stringify({

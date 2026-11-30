@@ -11,19 +11,23 @@ import {
 const RANKS: Rank[] = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
 
 /**
- * Prompt for a TIGHT card-face crop (not full table).
- * Image is already cropped to one card — read corner index only.
+ * Minimal prompt — single card crop → flat JSON only.
  */
-export const VISION_PROMPT = `This image is a CLOSE-UP of ONE standard playing card face (already cropped).
-Read the rank and suit from the card INDEX in a corner (letter/number + suit symbol).
-Return JSON only.
-Ranks: A,2,3,4,5,6,7,8,9,10,J,Q,K
-Suits: S=spades, H=hearts, D=diamonds, C=clubs
-French index letters map: V→J, D→Q, R→K (still output J/Q/K).
-If the face is readable: {"cards":[{"rank":"Q","suit":"C","confidence":0.95}],"status":"cards","confidence":0.95}
-If blurry/unreadable: {"cards":[],"status":"unclear","confidence":0.2}
-Do NOT return status empty when a card face fills most of the image.
-Never invent. One card max.`;
+export const VISION_PROMPT = `Identify this single playing card.
+Return only JSON.
+Determine:
+- rank
+- suit
+- confidence
+Allowed ranks:
+A,2,3,4,5,6,7,8,9,10,J,Q,K
+Allowed suits:
+SPADES, HEARTS, DIAMONDS, CLUBS
+French index letters: V→J, D→Q, R→K.
+Example: {"rank":"Q","suit":"CLUBS","confidence":0.96}
+If the card cannot be read reliably, return confidence below 0.5.
+Do not guess.
+No other text.`;
 
 export function buildUserPrompt(_zone: VisionZoneKey): string {
   return VISION_PROMPT;
@@ -100,8 +104,14 @@ export function validateVisionPayload(
     if (parsed) cards.push(parsed);
   }
 
-  if (status === 'cards' && cards.length === 0) status = 'unclear';
-  if (status === 'empty') cards.length = 0;
+  // Flat format: {"rank":"Q","suit":"CLUBS","confidence":0.96}
+  if (cards.length === 0 && (obj.rank != null || obj.suit != null)) {
+    const one = parseOneCard(obj);
+    if (one) {
+      cards.push(one);
+      status = 'cards';
+    }
+  }
 
   let confidence = Number(obj.confidence);
   if (!Number.isFinite(confidence)) {
@@ -113,6 +123,15 @@ export function validateVisionPayload(
           : 0.2;
   }
   confidence = Math.max(0, Math.min(1, confidence));
+
+  // Low confidence → do not invent an identity
+  if (cards.length > 0 && confidence < 0.5) {
+    cards.length = 0;
+    status = 'unclear';
+  }
+
+  if (status === 'cards' && cards.length === 0) status = 'unclear';
+  if (status === 'empty') cards.length = 0;
 
   return { zone, status, cards, confidence, provider, model, raw };
 }
