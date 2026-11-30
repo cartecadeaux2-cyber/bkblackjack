@@ -42,24 +42,39 @@ export class CardClassifier {
       isFaceDown: false,
     };
 
-    let img = cardImage;
-    for (let rot = 0; rot < 4; rot++) {
-      if (rot > 0) img = rotate90CW(img);
-      // Also ensure portrait for index extraction (swap if landscape)
-      const oriented =
-        img.width > img.height * 1.15 ? rotate90CW(img) : img;
+    // Fast path: portrait + one 180° flip (indices at opposite corner). Skip full 4-rot unless weak.
+    let img =
+      cardImage.width > cardImage.height * 1.15
+        ? rotate90CW(cardImage)
+        : cardImage;
 
-      if (isFaceDown(oriented)) {
+    for (let pass = 0; pass < 2; pass++) {
+      if (pass === 1) {
+        img = rotate90CW(rotate90CW(img)); // 180°
+      }
+
+      if (isFaceDown(img)) {
         if (best.confidence < 0.95) {
           best = { rank: null, suit: null, confidence: 0.95, isFaceDown: true };
         }
         continue;
       }
 
-      const result = this.classifyUpright(oriented);
+      const result = this.classifyUpright(img);
       if (result.confidence > best.confidence) best = result;
-      // Early exit if very confident
-      if (best.confidence >= 0.92 && best.rank && best.suit) break;
+      if (best.confidence >= 0.7 && best.rank && best.suit) break;
+    }
+
+    // Slow path only if still weak
+    if (!(best.rank && best.suit && best.confidence >= 0.55)) {
+      let spin = img;
+      for (let rot = 0; rot < 2; rot++) {
+        spin = rotate90CW(spin);
+        if (isFaceDown(spin)) continue;
+        const result = this.classifyUpright(spin);
+        if (result.confidence > best.confidence) best = result;
+        if (best.confidence >= 0.7 && best.rank && best.suit) break;
+      }
     }
 
     return best;
@@ -70,26 +85,27 @@ export class CardClassifier {
       return classifyHeuristic(cardImage);
     }
 
-    // Index can sit in any corner depending on rotation — try all 4.
-    let bestRank: { key: string; score: number } | null = null;
-    let bestSuit: { key: string; score: number } | null = null;
+    // Prefer TOP-LEFT index crop (rank above suit) — fastest path
+    let bestRank: { key: string; score: number; second: number } | null = null;
+    let bestSuit: { key: string; score: number; second: number } | null = null;
 
     for (const index of extractAllCornerIndexes(cardImage)) {
-      const gray = toGray(index);
+      const rankRoi = extractRankFromCorner(index);
+      const suitRoi = extractSuitFromCorner(index);
       const rankScores = scoreAgainst(
-        gray,
+        toGray(rankRoi),
         this.bank.ranks,
         this.bank.patchW,
         this.bank.patchH,
-        index.width,
-        index.height,
+        rankRoi.width,
+        rankRoi.height,
       );
-      const top = topEntry(rankScores);
-      if (top && (!bestRank || top.score > bestRank.score)) bestRank = top;
-    }
+      const top = rankScores[0];
+      const second = rankScores[1]?.score ?? 0;
+      if (top && (!bestRank || top.score > bestRank.score)) {
+        bestRank = { key: top.key, score: top.score, second };
+      }
 
-    const suitRoi = extractSuitRoi(cardImage) ?? extractIndexRoi(cardImage);
-    if (suitRoi) {
       const suitScores = scoreAgainst(
         toGray(suitRoi),
         this.bank.suits,
@@ -98,16 +114,45 @@ export class CardClassifier {
         suitRoi.width,
         suitRoi.height,
       );
-      bestSuit = topEntry(suitScores);
+      const sTop = suitScores[0];
+      const sSecond = suitScores[1]?.score ?? 0;
+      if (sTop && (!bestSuit || sTop.score > bestSuit.score)) {
+        bestSuit = { key: sTop.key, score: sTop.score, second: sSecond };
+      }
     }
 
-    // Suit color family as soft prior (red vs black)
+    // Suit color family as hard filter (red vs black)
     const colorHint = estimateColorFamily(cardImage);
     if (bestSuit && colorHint) {
       const isRed =
         bestSuit.key === 'HEARTS' || bestSuit.key === 'DIAMONDS';
       if ((colorHint === 'RED' && !isRed) || (colorHint === 'BLACK' && isRed)) {
-        bestSuit = { ...bestSuit, score: bestSuit.score * 0.85 };
+        // Prefer the best matching suit in the correct color family
+        const family = colorHint === 'RED' ? ['HEARTS', 'DIAMONDS'] : ['SPADES', 'CLUBS'];
+        const suitRoi =
+          extractSuitFromCorner(extractAllCornerIndexes(cardImage)[0]) ??
+          extractSuitRoi(cardImage);
+        if (suitRoi) {
+          const filtered: Partial<Record<string, Float32Array>> = {};
+          for (const k of family) {
+            if (this.bank.suits[k as Suit]) filtered[k] = this.bank.suits[k as Suit];
+          }
+          const scores = scoreAgainst(
+            toGray(suitRoi),
+            filtered,
+            this.bank.patchW,
+            this.bank.patchH,
+            suitRoi.width,
+            suitRoi.height,
+          );
+          if (scores[0]) {
+            bestSuit = {
+              key: scores[0].key,
+              score: scores[0].score,
+              second: scores[1]?.score ?? 0,
+            };
+          }
+        }
       }
     }
 
@@ -115,10 +160,22 @@ export class CardClassifier {
       return { rank: null, suit: null, confidence: 0.15, isFaceDown: false };
     }
 
+    const rank = mapRankAlias(bestRank.key);
+    if (!rank) {
+      return { rank: null, suit: null, confidence: 0.15, isFaceDown: false };
+    }
+
+    // Margin: reject ambiguous (best barely beats second)
+    const rankMargin = bestRank.score - bestRank.second;
+    const suitMargin = bestSuit.score - bestSuit.second;
+    let confidence = Math.min(bestRank.score, bestSuit.score);
+    if (rankMargin < 0.04) confidence *= 0.85;
+    if (suitMargin < 0.04) confidence *= 0.85;
+
     return {
-      rank: bestRank.key as Rank,
+      rank,
       suit: bestSuit.key as Suit,
-      confidence: Math.min(bestRank.score, bestSuit.score),
+      confidence,
       isFaceDown: false,
     };
   }
@@ -168,8 +225,9 @@ function extractIndexRoi(img: ImageData): ImageData | null {
 }
 
 function extractAllCornerIndexes(img: ImageData): ImageData[] {
-  const w = Math.max(8, Math.floor(img.width * 0.22));
-  const h = Math.max(12, Math.floor(img.height * 0.32));
+  // Tight index corners — rank+suit live here on standard decks
+  const w = Math.max(10, Math.floor(img.width * 0.28));
+  const h = Math.max(16, Math.floor(img.height * 0.36));
   const x2 = Math.max(0, img.width - w - 1);
   const y2 = Math.max(0, img.height - h - 1);
   return [
@@ -180,12 +238,38 @@ function extractAllCornerIndexes(img: ImageData): ImageData[] {
   ];
 }
 
+/** Upper ~55% of corner index = rank glyph */
+function extractRankFromCorner(corner: ImageData): ImageData {
+  const h = Math.max(8, Math.floor(corner.height * 0.55));
+  return crop(corner, { x: 0, y: 0, w: corner.width, h });
+}
+
+/** Lower ~55% of corner index = suit glyph */
+function extractSuitFromCorner(corner: ImageData): ImageData {
+  const y = Math.floor(corner.height * 0.4);
+  const h = Math.max(8, corner.height - y);
+  return crop(corner, { x: 0, y, w: corner.width, h });
+}
+
 function extractSuitRoi(img: ImageData): ImageData | null {
   const w = Math.max(8, Math.floor(img.width * 0.2));
   const h = Math.max(10, Math.floor(img.height * 0.2));
   const y = Math.floor(img.height * 0.2);
   return crop(img, { x: 2, y, w, h });
 }
+
+/** Map French face letters + aliases → standard ranks */
+function mapRankAlias(key: string): Rank | null {
+  const u = key.toUpperCase();
+  if ((ALL_RANKS as readonly string[]).includes(u)) return u as Rank;
+  if (u === 'D' || u === 'DAME' || u === 'QUEEN') return 'Q';
+  if (u === 'V' || u === 'VALET' || u === 'JACK') return 'J';
+  if (u === 'R' || u === 'ROI' || u === 'KING') return 'K';
+  if (u === 'AS' || u === 'ACE') return 'A';
+  if (u === 'T') return '10';
+  return null;
+}
+
 
 function allocImageData(w: number, h: number): ImageData {
   const data = new Uint8ClampedArray(Math.max(0, w) * Math.max(0, h) * 4);
@@ -285,8 +369,11 @@ function scoreAgainst(
   sh?: number,
 ): Array<{ key: string; score: number }> {
   const width = sw ?? Math.round(Math.sqrt(gray.length));
-  const height = sh ?? Math.round(gray.length / width);
-  const resized = resizeGray(gray, width, height, tw, th);
+  const height = sh ?? Math.round(gray.length / Math.max(1, width));
+  const resized =
+    width === tw && height === th && gray.length === tw * th
+      ? gray
+      : resizeGray(gray, width, height, tw, th);
   const scores: Array<{ key: string; score: number }> = [];
   for (const [key, tmpl] of Object.entries(bank)) {
     if (!tmpl) continue;
@@ -383,6 +470,11 @@ export function buildProceduralTemplates(patchW = 32, patchH = 48): TemplateBank
   for (const rank of ALL_RANKS) {
     ranks[rank] = renderGlyph(rank, patchW, patchH);
   }
+  // French face letters (common on EU decks) — classified then mapped to J/Q/K
+  (ranks as Record<string, Float32Array>)['D'] = renderGlyph('D', patchW, patchH);
+  (ranks as Record<string, Float32Array>)['V'] = renderGlyph('V', patchW, patchH);
+  (ranks as Record<string, Float32Array>)['R'] = renderGlyph('R', patchW, patchH);
+
   for (const suit of ALL_SUITS) {
     suits[suit] = renderSuit(suit, patchW, patchH);
   }

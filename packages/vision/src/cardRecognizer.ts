@@ -40,9 +40,10 @@ export class LocalCardRecognizer implements CardRecognizer {
   private classifier = new CardClassifier();
   private minConfidence: number;
 
-  constructor(minConfidence = 0.52) {
+  constructor(minConfidence = 0.5) {
     this.minConfidence = minConfidence;
-    this.classifier.setTemplates(buildProceduralTemplates(28, 42));
+    // Larger templates = more discriminative corner match
+    this.classifier.setTemplates(buildProceduralTemplates(36, 52));
   }
 
   isAvailable(): boolean {
@@ -176,7 +177,10 @@ export function extractRectifiedCard(zoneImg: ImageData): ImageData {
 }
 
 /** Full card-crop with metadata for logs / Gemini HQ encode. */
-export function extractCardCrop(zoneImg: ImageData): CardCropResult {
+export function extractCardCrop(
+  zoneImg: ImageData,
+  opts: { fast?: boolean } = {},
+): CardCropResult {
   const inset = Math.max(
     4,
     Math.round(Math.min(zoneImg.width, zoneImg.height) * 0.06),
@@ -189,15 +193,16 @@ export function extractCardCrop(zoneImg: ImageData): CardCropResult {
   });
 
   const blob = findCardBlobQuad(work);
+  // Fast local path: smaller warp; Gemini fallback can re-upscale via JPEG HQ
+  const outW = opts.fast ? 180 : 320;
+  const outH = opts.fast ? 252 : 448;
+
   if (blob && blob.length === 4) {
     const bw = Math.abs(blob[1].x - blob[0].x);
     const bh = Math.abs(blob[2].y - blob[1].y);
     const coverFrac = (bw * bh) / Math.max(1, work.width * work.height);
-    // Portrait warp at HQ — keep playing-card aspect ~5:7
-    const outW = 320;
-    const outH = 448;
     const warped = warpQuadToRect(work, blob, outW, outH);
-    const image = enhanceCardImage(warped);
+    const image = opts.fast ? warped : enhanceCardImage(warped);
     return {
       image,
       width: image.width,
@@ -207,7 +212,7 @@ export function extractCardCrop(zoneImg: ImageData): CardCropResult {
     };
   }
 
-  const image = enhanceCardImage(work);
+  const image = opts.fast ? work : enhanceCardImage(work);
   return {
     image,
     width: image.width,

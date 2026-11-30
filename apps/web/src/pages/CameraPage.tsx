@@ -49,11 +49,13 @@ const ZONE_COLOR: Record<ZoneKey, string> = {
 };
 
 /** Debounce before ID burst — keep short for speed */
-const STABILIZE_MS = 50;
-const ID_SAMPLE_GAP_MS = 40;
-const ID_SAMPLES = 3;
-/** Max Gemini/local ID attempts per physical card placement */
-const ID_MAX_ATTEMPTS = 3;
+const STABILIZE_MS = 20;
+const ID_SAMPLE_GAP_MS = 16;
+const ID_SAMPLES = 2;
+/** Hard cap: never stay IDENTIFYING longer than this */
+const ID_TIMEOUT_MS = 750;
+/** One Gemini fallback attempt max per placement (async, non-blocking) */
+const ID_MAX_GEMINI = 1;
 
 interface StoredZones {
   zones: Partial<Record<ZoneKey, Rect>>;
@@ -83,8 +85,9 @@ export function CameraPage() {
       clearFrames: 12, // anti-flicker: stay PRESENT until long absence
     }),
   );
-  const localRecRef = useRef(new LocalCardRecognizer(0.58));
-  const idStabRef = useRef(new IdentificationStabilizer(2, 0.58, 0.9));
+  const localRecRef = useRef(new LocalCardRecognizer(0.5));
+  /** 1 vote enough if conf≥0.62; else need 2 agreeing frames */
+  const idStabRef = useRef(new IdentificationStabilizer(1, 0.5, 0.62));
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const phaseRef = useRef<AppPhase>('SETUP');
   const idRequested = useRef<Partial<Record<ZoneKey, boolean>>>({});
@@ -116,6 +119,7 @@ export function CameraPage() {
   const [previewCorner, setPreviewCorner] = useState<Point2D | null>(null);
   const [zoneUi, setZoneUi] = useState<Partial<Record<ZoneKey, ZoneUi>>>({});
   const [presenceLog, setPresenceLog] = useState<string[]>([]);
+  const [idPerf, setIdPerf] = useState<string>('');
   const [analyzing, setAnalyzing] = useState<ZoneKey | null>(null);
   const [fps, setFps] = useState(0);
   const [localVisionOk, setLocalVisionOk] = useState(true);
@@ -344,83 +348,137 @@ export function CameraPage() {
     [pushPresenceLog],
   );
 
+  const commitIdentity = useCallback(
+    async (
+      zone: ZoneKey,
+      code: string,
+      conf: number,
+      alreadyInjected: boolean,
+      source: 'local' | 'gemini',
+    ) => {
+      const pretty = code
+        .replace(/S$/, '♠')
+        .replace(/H$/, '♥')
+        .replace(/D$/, '♦')
+        .replace(/C$/, '♣');
+      idCached.current[zone] = code;
+      idRequested.current[zone] = true;
+      logIdentity(zone, `CONFIRMED = ${code} [${source}]`);
+      setZoneUi((p) => ({
+        ...p,
+        [zone]: {
+          phase: 'PRESENT',
+          label: 'CARD PRESENT',
+          cards: pretty,
+        },
+      }));
+      setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
+
+      if (alreadyInjected) return;
+      const m = code.match(/^(10|[A2-9JQK])([SHDC])$/);
+      if (!m) return;
+      const suitMap = {
+        S: 'SPADES',
+        H: 'HEARTS',
+        D: 'DIAMONDS',
+        C: 'CLUBS',
+      } as const;
+      try {
+        await submitCardIdentified(
+          sessionId.toUpperCase(),
+          zone,
+          { rank: m[1], suit: suitMap[m[2] as keyof typeof suitMap] },
+          conf,
+          source === 'gemini' ? 'GEMINI' : 'VISION',
+        );
+      } catch {
+        /* non-blocking */
+      }
+    },
+    [sessionId, logIdentity],
+  );
+
   const identifyZone = useCallback(
     async (zone: ZoneKey, reason: string) => {
       if (phaseRef.current !== 'GAME_RUNNING') return;
       const canvas = canvasRef.current;
       const rect = zonesRef.current[zone];
       if (!canvas || !rect) return;
-      // Per-zone lock — other zones keep running independently
       if (busyZone.current[zone]) return;
 
-      // CACHE: already identified this physical placement — no Gemini spam
       if (idCached.current[zone] && reason !== 'force') {
         logIdentity(zone, `CACHE HIT ${idCached.current[zone]}`);
         return;
       }
 
       const seq = Date.now();
+      const t0 = performance.now();
       busyZone.current[zone] = true;
       inFlight.current[zone] = seq;
       idRequested.current[zone] = true;
       idStabRef.current.reset(zone);
-      const attempt = (idAttempts.current[zone] ?? 0) + 1;
-      idAttempts.current[zone] = attempt;
 
       setAnalyzing(zone);
-      // IDENTITY only — never change presence label away from CARD PRESENT
-      logIdentity(zone, `IDENTIFY START #${attempt} (${reason})`);
+      logIdentity(zone, `IDENTIFY START (${reason})`);
       setZoneUi((p) => ({
         ...p,
         [zone]: {
           phase: 'PRESENT',
           label: 'CARD PRESENT',
-          cards:
-            p[zone]?.cards === 'EMPTY' ||
-            p[zone]?.cards === '…' ||
-            p[zone]?.cards === 'IDENTITY_UNKNOWN'
-              ? 'IDENTIFYING'
-              : p[zone]?.cards || 'IDENTIFYING',
+          cards: 'IDENTIFYING',
         },
       }));
 
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-      const prettyOf = (code: string) =>
-        code
-          .replace(/S$/, '♠')
-          .replace(/H$/, '♥')
-          .replace(/D$/, '♦')
-          .replace(/C$/, '♣');
+
+      // Hard timeout → leave IDENTIFYING immediately
+      const timeoutId = window.setTimeout(() => {
+        if (inFlight.current[zone] !== seq) return;
+        if (idCached.current[zone]) return;
+        logIdentity(zone, `TIMEOUT ${ID_TIMEOUT_MS}ms → UNKNOWN`);
+        setZoneUi((p) => ({
+          ...p,
+          [zone]: {
+            phase: 'PRESENT',
+            label: 'CARD PRESENT',
+            cards: 'IDENTITY_UNKNOWN',
+          },
+        }));
+        setAnalyzing((a) => (a === zone ? null : a));
+        setIdPerf(
+          `${ZONE_LABEL[zone]} TIMEOUT ${ID_TIMEOUT_MS}ms → UNKNOWN (presence kept)`,
+        );
+      }, ID_TIMEOUT_MS);
 
       try {
         let committedCode: string | null = null;
         let committedConf = 0;
         let bestCardImg: ImageData | null = null;
         let bestSharp = -1;
-        let bestMeta = { width: 0, height: 0, tight: false };
+        let cropMs = 0;
+        let localMs = 0;
 
-        // Burst of quick CARD crops (~120ms) — local vote, never invent
+        // ——— LOCAL ONLY (sync-ish, <~100ms) ———
         for (let sample = 0; sample < ID_SAMPLES; sample++) {
           if (inFlight.current[zone] !== seq) return;
+          if (performance.now() - t0 > ID_TIMEOUT_MS) break;
+
+          const tc = performance.now();
           const zoneImg = canvasRectToImageData(canvas, rect);
-          const crop = extractCardCrop(zoneImg);
+          // Fast card ROI for local corner classifier
+          const crop = extractCardCrop(zoneImg, { fast: true });
+          cropMs += performance.now() - tc;
           const cardImg = crop.image;
           const sharp = imageSharpness(cardImg);
           if (sample === 0 || sharp > bestSharp) {
             bestSharp = sharp;
             bestCardImg = cardImg;
-            bestMeta = {
-              width: crop.width,
-              height: crop.height,
-              tight: crop.tight,
-            };
           }
-          logIdentity(
-            zone,
-            `CARD_CROP ${crop.width}x${crop.height} tight=${crop.tight} sharp=${sharp.toFixed(1)}`,
-          );
 
+          const tl = performance.now();
           const local = localRecRef.current.recognize(cardImg);
+          localMs += performance.now() - tl;
+
           if (local.status === 'identified' && local.code) {
             logIdentity(
               zone,
@@ -444,42 +502,92 @@ export function CameraPage() {
           }
         }
 
-        // ONE Gemini call on best CARD crop only (never full frame)
-        let alreadyInjected = false;
-        if (!committedCode && !quotaRef.current && geminiOk && bestCardImg) {
-          const b64 = imageDataToHqJpegBase64(bestCardImg, 0.95, 480);
-          if (b64) {
-            logIdentity(
-              zone,
-              `GEMINI REQUEST #${attempt} crop=${bestMeta.width}x${bestMeta.height}`,
-            );
+        const { luma } = cropDiffScore(canvas, rect, null);
+        lastIdLuma.current[zone] = luma;
+
+        if (committedCode) {
+          window.clearTimeout(timeoutId);
+          const total = Math.round(performance.now() - t0);
+          setIdPerf(
+            `${ZONE_LABEL[zone]} CROP ${Math.round(cropMs)}ms · LOCAL ${Math.round(localMs)}ms · ${committedCode} · TOTAL ${total}ms`,
+          );
+          await commitIdentity(zone, committedCode, committedConf, false, 'local');
+          return;
+        }
+
+        // Local failed — leave IDENTIFYING NOW (prefer UNKNOWN over long wait)
+        window.clearTimeout(timeoutId);
+        const localTotal = Math.round(performance.now() - t0);
+        logIdentity(zone, 'LOCAL UNKNOWN');
+        setZoneUi((p) => ({
+          ...p,
+          [zone]: {
+            phase: 'PRESENT',
+            label: 'CARD PRESENT',
+            cards: 'IDENTITY_UNKNOWN',
+          },
+        }));
+        setAnalyzing((a) => (a === zone ? null : a));
+        setDiag(`${ZONE_LABEL[zone]} CARD PRESENT · IDENTITY UNKNOWN`);
+
+        // ——— GEMINI FALLBACK (async, non-blocking) — 1 shot ———
+        const geminiAttempt = idAttempts.current[zone] ?? 0;
+        if (
+          bestCardImg &&
+          !quotaRef.current &&
+          geminiOk &&
+          geminiAttempt < ID_MAX_GEMINI &&
+          presenceLocked.current[zone] &&
+          !idCached.current[zone]
+        ) {
+          idAttempts.current[zone] = geminiAttempt + 1;
+          const cardForGemini = bestCardImg;
+          const tg0 = performance.now();
+          logIdentity(zone, 'GEMINI FALLBACK (async)');
+          setIdPerf(
+            `${ZONE_LABEL[zone]} LOCAL UNKNOWN ${localTotal}ms → GEMINI async…`,
+          );
+
+          // Fire-and-forget — does NOT hold busyZone / IDENTIFYING
+          void (async () => {
             try {
+              const b64 = imageDataToHqJpegBase64(cardForGemini, 0.92, 400);
+              if (!b64) return;
               const out = await analyzeZoneCrop(
                 sessionId.toUpperCase(),
                 zone,
                 b64,
                 'image/jpeg',
               );
+              const geminiMs = Math.round(performance.now() - tg0);
+              if (idCached.current[zone] || !presenceLocked.current[zone]) return;
               if (out.skipped) {
                 logIdentity(zone, `GEMINI SKIPPED ${out.reason || 'cooldown'}`);
-              } else {
-                const c0 = out.result.cards[0];
-                const conf = c0?.confidence || out.result.confidence || 0;
-                if (c0?.code && conf >= 0.55) {
-                  committedCode = c0.code;
-                  committedConf = conf;
-                  logIdentity(
-                    zone,
-                    `GEMINI RESULT = ${c0.code} conf=${conf.toFixed(2)}`,
-                  );
-                } else {
-                  logIdentity(
-                    zone,
-                    `GEMINI RESULT = ${out.result.status.toUpperCase()} (no card)`,
-                  );
-                }
+                setIdPerf(
+                  `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI skipped · TOTAL ${localTotal}ms`,
+                );
+                return;
               }
-              alreadyInjected = Boolean(out.injectResults?.some((i) => i.ok));
+              const c0 = out.result.cards[0];
+              const conf = c0?.confidence || out.result.confidence || 0;
+              if (c0?.code && conf >= 0.55) {
+                logIdentity(zone, `GEMINI RESULT = ${c0.code}`);
+                setIdPerf(
+                  `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI ${geminiMs}ms · ${c0.code} · TOTAL ${localTotal + geminiMs}ms`,
+                );
+                await commitIdentity(
+                  zone,
+                  c0.code,
+                  conf,
+                  Boolean(out.injectResults?.some((i) => i.ok)),
+                  'gemini',
+                );
+              } else {
+                logIdentity(zone, `GEMINI ${out.result.status.toUpperCase()}`);
+                setIdPerf(
+                  `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI ${geminiMs}ms no-card · TOTAL ${localTotal + geminiMs}ms`,
+                );
+              }
             } catch (e) {
               const msg = String((e as Error).message || e);
               if (/429|QUOTA/i.test(msg)) {
@@ -489,107 +597,20 @@ export function CameraPage() {
               } else if (/503/i.test(msg)) {
                 logIdentity(zone, 'GEMINI = 503');
               } else {
-                logIdentity(zone, `GEMINI ERR ${msg.slice(0, 80)}`);
+                logIdentity(zone, `GEMINI ERR ${msg.slice(0, 60)}`);
               }
-            }
-          }
-        } else if (!committedCode && (quotaRef.current || !geminiOk)) {
-          logIdentity(zone, 'GEMINI SKIPPED (quota/offline)');
-        }
-
-        const { luma } = cropDiffScore(canvas, rect, null);
-        lastIdLuma.current[zone] = luma;
-
-        if (committedCode) {
-          const pretty = prettyOf(committedCode);
-          idCached.current[zone] = committedCode;
-          idRequested.current[zone] = true; // cache lock — no more ID until removal
-          logIdentity(zone, `CONFIRMED = ${committedCode}`);
-          setZoneUi((p) => ({
-            ...p,
-            [zone]: {
-              phase: 'PRESENT',
-              label: 'CARD PRESENT',
-              cards: pretty,
-            },
-          }));
-
-          if (!alreadyInjected) {
-            const m = committedCode.match(/^(10|[A2-9JQK])([SHDC])$/);
-            if (m) {
-              const suitMap = {
-                S: 'SPADES',
-                H: 'HEARTS',
-                D: 'DIAMONDS',
-                C: 'CLUBS',
-              } as const;
-              const submitted = await submitCardIdentified(
-                sessionId.toUpperCase(),
-                zone,
-                { rank: m[1], suit: suitMap[m[2] as keyof typeof suitMap] },
-                committedConf,
-                'VISION',
+              setIdPerf(
+                `${ZONE_LABEL[zone]} LOCAL UNKNOWN · GEMINI fail · presence kept`,
               );
-              if (submitted.ok) {
-                setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
-              } else {
-                setDiag(
-                  `${ZONE_LABEL[zone]} ID ${pretty} mais moteur: ${submitted.reason || submitted.error}`,
-                );
-              }
             }
-          } else {
-            setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
-          }
+          })();
         } else {
-          // Presence STAYS CARD_PRESENT — identity unknown does NOT clear presence
-          logIdentity(zone, 'UNKNOWN');
-          setZoneUi((p) => {
-            const prev = p[zone];
-            const keepId =
-              prev?.cards &&
-              prev.cards !== 'EMPTY' &&
-              prev.cards !== '…' &&
-              prev.cards !== 'IDENTIFYING' &&
-              prev.cards !== 'IDENTITY_UNKNOWN'
-                ? prev.cards
-                : 'IDENTITY_UNKNOWN';
-            return {
-              ...p,
-              [zone]: {
-                phase: 'PRESENT',
-                label: 'CARD PRESENT',
-                cards: keepId,
-              },
-            };
-          });
-          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT · IDENTITY UNKNOWN`);
-
-          // Limited backoff retries — never spam Gemini every frame
-          if (
-            attempt < ID_MAX_ATTEMPTS &&
-            !quotaRef.current &&
-            presenceLocked.current[zone]
-          ) {
-            idRequested.current[zone] = false;
-            const delay = 700 * attempt;
-            window.setTimeout(() => {
-              if (
-                phaseRef.current === 'GAME_RUNNING' &&
-                presenceLocked.current[zone] &&
-                !busyZone.current[zone] &&
-                !idCached.current[zone] &&
-                !idRequested.current[zone]
-              ) {
-                void identifyRef.current(zone, 'retry');
-              }
-            }, delay);
-          } else {
-            // Stop retries for this placement — keep CARD_PRESENT + UNKNOWN
-            idRequested.current[zone] = true;
-          }
+          setIdPerf(
+            `${ZONE_LABEL[zone]} CROP ${Math.round(cropMs)}ms · LOCAL ${Math.round(localMs)}ms · UNKNOWN · TOTAL ${localTotal}ms`,
+          );
         }
       } finally {
+        window.clearTimeout(timeoutId);
         if (inFlight.current[zone] === seq) {
           inFlight.current[zone] = 0;
           busyZone.current[zone] = false;
@@ -597,7 +618,7 @@ export function CameraPage() {
         }
       }
     },
-    [sessionId, geminiOk, logIdentity],
+    [sessionId, geminiOk, logIdentity, commitIdentity],
   );
 
   useEffect(() => {
@@ -991,6 +1012,22 @@ export function CameraPage() {
           );
         })}
       </div>
+
+      {inGame && idPerf && (
+        <p
+          style={{
+            margin: 0,
+            padding: '0.45rem 0.65rem',
+            fontSize: '0.78rem',
+            fontFamily: 'ui-monospace, Consolas, monospace',
+            background: 'rgba(61,155,110,0.18)',
+            borderRadius: 8,
+            color: '#d8efe3',
+          }}
+        >
+          {idPerf}
+        </p>
+      )}
 
       {inGame && presenceLog.length > 0 && (
         <pre
