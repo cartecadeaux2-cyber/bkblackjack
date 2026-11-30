@@ -18,9 +18,24 @@ import { EventProcessor } from './eventProcessor.js';
 const PORT = Number(process.env.PORT || 8787);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WEB_DIST =
-  process.env.WEB_DIST ||
-  path.resolve(__dirname, '../../../apps/web/dist');
+
+function resolveWebDist(): string | null {
+  const candidates = [
+    process.env.WEB_DIST,
+    path.resolve(process.cwd(), 'apps/web/dist'),
+    path.resolve(process.cwd(), '../web/dist'),
+    path.resolve(__dirname, '../../../apps/web/dist'),
+    path.resolve(__dirname, '../../web/dist'),
+  ].filter(Boolean) as string[];
+
+  for (const candidate of candidates) {
+    const abs = path.resolve(candidate);
+    if (fs.existsSync(path.join(abs, 'index.html'))) return abs;
+  }
+  return null;
+}
+
+const WEB_DIST = resolveWebDist();
 
 const app = express();
 app.use(cors({ origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',') }));
@@ -326,8 +341,8 @@ io.on('connection', (socket) => {
 });
 
 // Serve SPA when web dist is present (Render all-in-one free deploy).
-if (fs.existsSync(WEB_DIST)) {
-  app.use(express.static(WEB_DIST));
+if (WEB_DIST) {
+  app.use(express.static(WEB_DIST, { index: false }));
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
       next();
@@ -336,6 +351,8 @@ if (fs.existsSync(WEB_DIST)) {
     res.sendFile(path.join(WEB_DIST, 'index.html'));
   });
   console.log(`[bkblackjack] Serving UI from ${WEB_DIST}`);
+} else {
+  console.warn('[bkblackjack] No web dist found — API only');
 }
 
 server.listen(PORT, () => {
