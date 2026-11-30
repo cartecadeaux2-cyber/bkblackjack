@@ -49,7 +49,7 @@ export class CardClassifier {
       const oriented =
         img.width > img.height * 1.15 ? rotate90CW(img) : img;
 
-      if (this.isFaceDown(oriented)) {
+      if (isFaceDown(oriented)) {
         if (best.confidence < 0.95) {
           best = { rank: null, suit: null, confidence: 0.95, isFaceDown: true };
         }
