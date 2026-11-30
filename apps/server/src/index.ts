@@ -21,9 +21,10 @@ const PORT = Number(process.env.PORT || 8787);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+await visionService.init();
 const visionStatus = visionService.status();
 console.log(
-  `[bkblackjack] Vision provider=${visionStatus.provider} model=${visionStatus.model} ready=${visionStatus.ready} geminiKey=${visionStatus.hasGeminiKey} openaiKey=${visionStatus.hasOpenAIKey}`,
+  `[bkblackjack] Vision ${visionStatus.vision} provider=${visionStatus.provider} model=${visionStatus.model} status=${visionStatus.modelStatus} geminiKey=${visionStatus.hasGeminiKey}`,
 );
 
 function resolveWebDist(): string | null {

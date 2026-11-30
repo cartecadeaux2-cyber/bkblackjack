@@ -57,8 +57,12 @@ export async function fetchVisionStatus() {
   const res = await fetch(`${CONFIG.apiUrl}/api/vision/status`);
   return res.json() as Promise<{
     ready: boolean;
+    online?: boolean;
+    vision?: 'ONLINE' | 'OFFLINE';
     provider: string;
     model: string;
+    modelStatus?: 'AVAILABLE' | 'ERROR' | 'UNKNOWN';
+    modelDetail?: string;
     hasGeminiKey: boolean;
     hasOpenAIKey: boolean;
   }>;

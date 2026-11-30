@@ -24,10 +24,10 @@ services:
         value: ./data
       - key: VISION_PROVIDER
         value: gemini
-      - key: VISION_MODEL
-        value: gemini-2.0-flash
       - key: GEMINI_MODEL
-        value: gemini-2.0-flash
+        value: gemini-3.8-flash
+      - key: VISION_MODEL
+        value: gemini-3.8-flash
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY

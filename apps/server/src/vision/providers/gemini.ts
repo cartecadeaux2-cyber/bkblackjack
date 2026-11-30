@@ -1,25 +1,34 @@
 import { buildUserPrompt, parseVisionJson } from '../schema.js';
+import { resolveGeminiModel } from '../geminiModel.js';
 import type { VisionProvider, VisionZoneKey } from '../types.js';
 
 /**
- * Gemini Flash via REST. Model: VISION_MODEL || GEMINI_MODEL || gemini-2.0-flash
+ * Gemini Flash via REST. Model from GEMINI_MODEL (see resolveGeminiModel).
  */
 export class GeminiVisionProvider implements VisionProvider {
   readonly name = 'gemini';
   readonly model: string;
   private apiKey: string;
+  /** Set false after failed probe or 404 so we stop hammering. */
+  private online = true;
+  private lastError = '';
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
-    this.model =
-      model ||
-      process.env.VISION_MODEL ||
-      process.env.GEMINI_MODEL ||
-      'gemini-2.0-flash';
+    this.model = model || resolveGeminiModel();
   }
 
   isReady(): boolean {
-    return Boolean(this.apiKey);
+    return Boolean(this.apiKey) && this.online;
+  }
+
+  setOnline(online: boolean, detail = ''): void {
+    this.online = online;
+    this.lastError = detail;
+  }
+
+  getLastError(): string {
+    return this.lastError;
   }
 
   async analyzeZoneCrop(
@@ -28,6 +37,11 @@ export class GeminiVisionProvider implements VisionProvider {
     zone: VisionZoneKey,
   ) {
     if (!this.apiKey) throw new Error('GEMINI_API_KEY missing');
+    if (!this.online) {
+      throw new Error(
+        `VISION OFFLINE — model ${this.model} unavailable${this.lastError ? `: ${this.lastError}` : ''}`,
+      );
+    }
 
     const b64 = stripDataUrl(imageBase64);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
@@ -64,7 +78,13 @@ export class GeminiVisionProvider implements VisionProvider {
     const errText = res.ok ? '' : await res.text().catch(() => '');
 
     if (!res.ok) {
-      throw new Error(`Gemini HTTP ${res.status} (${httpMs}ms): ${errText.slice(0, 400)}`);
+      if (res.status === 404) {
+        this.online = false;
+        this.lastError = errText.slice(0, 280);
+      }
+      throw new Error(
+        `Gemini HTTP ${res.status} model=${this.model} (${httpMs}ms): ${errText.slice(0, 400)}`,
+      );
     }
 
     const json = (await res.json()) as {
@@ -83,6 +103,7 @@ export class GeminiVisionProvider implements VisionProvider {
       raw: {
         httpStatus: res.status,
         httpMs,
+        model: this.model,
         text,
         parsed: parsed.raw,
       },

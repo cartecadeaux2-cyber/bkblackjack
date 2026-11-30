@@ -98,10 +98,14 @@ export function CameraPage() {
   const [zoneUi, setZoneUi] = useState<Partial<Record<ZoneKey, ZoneUi>>>({});
   const [providerInfo, setProviderInfo] = useState({
     ready: false,
+    online: false,
+    vision: 'OFFLINE' as 'ONLINE' | 'OFFLINE',
     provider: '…',
     model: '…',
+    modelStatus: 'UNKNOWN' as 'AVAILABLE' | 'ERROR' | 'UNKNOWN',
     hasKey: false,
   });
+  const [parsedLine, setParsedLine] = useState('');
   const [sentPreview, setSentPreview] = useState<{
     zone: ZoneKey;
     dataUrl: string;
@@ -148,13 +152,19 @@ export function CameraPage() {
     pipelineRef.current = new VisionPipeline();
     void fetchVisionStatus()
       .then((s) => {
+        const online = Boolean(s.online ?? s.ready);
         setProviderInfo({
           ready: s.ready,
+          online,
+          vision: s.vision ?? (online ? 'ONLINE' : 'OFFLINE'),
           provider: s.provider,
           model: s.model,
+          modelStatus: s.modelStatus ?? (online ? 'AVAILABLE' : 'ERROR'),
           hasKey: s.hasGeminiKey || s.hasOpenAIKey,
         });
-        pushLog(`VISION ${s.provider}/${s.model} key=${s.hasGeminiKey || s.hasOpenAIKey}`);
+        pushLog(
+          `GEMINI MODEL=${s.model} STATUS=${s.modelStatus ?? '?'} VISION=${s.vision ?? '?'}`,
+        );
       })
       .catch((e) => pushLog(`status err ${e}`));
 
@@ -282,6 +292,7 @@ export function CameraPage() {
         bytes: packet.bytes,
       });
       setAnalyzing(zone);
+      setParsedLine('');
       pushLog(
         `${zone} SEND ${packet.width}x${packet.height} ${packet.bytes}B (${reason})`,
       );
@@ -298,7 +309,12 @@ export function CameraPage() {
         if (inFlight.current[zone] !== seq) return; // superseded
 
         const geminiMs = out.result.latencyMs || Math.round(performance.now() - t0);
-        const rawObj = out.result.raw as { text?: string; httpStatus?: number; httpMs?: number } | undefined;
+        const rawObj = out.result.raw as {
+          text?: string;
+          httpStatus?: number;
+          httpMs?: number;
+          model?: string;
+        } | undefined;
         setRawResponse(
           typeof rawObj?.text === 'string'
             ? rawObj.text
@@ -306,21 +322,34 @@ export function CameraPage() {
         );
         setHttpStatus(rawObj?.httpStatus ?? 200);
         setApiCalls(out.state.apiCalls);
+        const totalMs = Math.round(packet.cropMs + (rawObj?.httpMs ?? geminiMs));
         setTiming({
           localMs: Math.round((performance.now() - tLocal - packet.cropMs - geminiMs) * 10) / 10,
           cropMs: packet.cropMs,
           geminiMs: rawObj?.httpMs ?? geminiMs,
           parseMs: 1,
-          totalMs: Math.round(packet.cropMs + (rawObj?.httpMs ?? geminiMs)),
+          totalMs,
         });
         setProviderInfo((p) => ({
           ...p,
           provider: out.state.provider,
-          model: out.state.model,
+          model: out.result.model || out.state.model,
           ready: true,
+          online: true,
+          vision: 'ONLINE',
+          modelStatus: 'AVAILABLE',
         }));
 
         const cards = out.result.cards.map((c) => c.code).join(' ') || 'EMPTY';
+        const confPct = Math.round((out.result.confidence || 0) * 100);
+        const pretty =
+          out.result.cards.length === 0
+            ? `${ZONE_LABEL[zone]} → [] (${out.result.status})`
+            : `${ZONE_LABEL[zone]} → ${out.result.cards
+                .map((c) => `${c.code} (${Math.round((c.confidence || out.result.confidence) * 100)}%)`)
+                .join(' ')}`;
+        setParsedLine(pretty);
+
         setZoneUi((prev) => ({
           ...prev,
           [zone]: {
@@ -335,7 +364,6 @@ export function CameraPage() {
             conf: out.result.confidence,
           },
         }));
-        // Refresh other zones from tracker state
         setZoneUi((prev) => {
           const next = { ...prev };
           for (const z of ZONE_ORDER) {
@@ -351,7 +379,6 @@ export function CameraPage() {
           return next;
         });
 
-        // Re-anchor local change detection to post-Gemini crop
         const canvasNow = canvasRef.current;
         const rectNow = zonesRef.current[zone];
         if (canvasNow && rectNow) {
@@ -364,15 +391,27 @@ export function CameraPage() {
           `${zone} ← ${out.result.status} [${out.result.cards.map((c) => c.code).join(',')}] ${geminiMs}ms`,
         );
         setDiag(
-          `${ZONE_LABEL[zone]} → ${cards} (${geminiMs}ms)`,
+          `${ZONE_LABEL[zone]} → ${cards}${confPct ? ` ${confPct}%` : ''} · TOTAL ${(totalMs / 1000).toFixed(3)}s`,
         );
       } catch (e) {
         if ((e as Error).name === 'AbortError') return;
         const err = e as Error & { httpStatus?: number; body?: unknown };
-        setHttpStatus(err.httpStatus ?? null);
-        setRawResponse(String(err.message));
-        pushLog(`${zone} ERROR ${err.message}`);
-        setDiag(`Erreur Gemini: ${err.message}`);
+        const msg = String(err.message);
+        const m404 = /HTTP (\d+)/.exec(msg);
+        setHttpStatus(m404 ? Number(m404[1]) : err.httpStatus ?? null);
+        setRawResponse(msg);
+        setParsedLine('');
+        if (/VISION OFFLINE|HTTP 404/.test(msg)) {
+          setProviderInfo((p) => ({
+            ...p,
+            online: false,
+            vision: 'OFFLINE',
+            modelStatus: 'ERROR',
+            ready: false,
+          }));
+        }
+        pushLog(`${zone} ERROR ${msg}`);
+        setDiag(`Erreur Gemini: ${msg}`);
       } finally {
         if (inFlight.current[zone] === seq) setAnalyzing(null);
         setLogs([...logRef.current]);
@@ -383,13 +422,16 @@ export function CameraPage() {
 
   const scheduleGemini = useCallback(
     (zone: ZoneKey, reason: string) => {
+      if (providerInfo.vision === 'OFFLINE' && providerInfo.modelStatus === 'ERROR') {
+        return;
+      }
       const prev = debounceTimer.current[zone];
       if (prev) window.clearTimeout(prev);
       debounceTimer.current[zone] = window.setTimeout(() => {
         void runGemini(zone, reason);
       }, STABILIZE_MS);
     },
-    [runGemini],
+    [runGemini, providerInfo.vision, providerInfo.modelStatus],
   );
 
   const testGemini = useCallback(() => {
@@ -652,7 +694,7 @@ export function CameraPage() {
       {/* EXACT image sent to Gemini */}
       <div className="gemini-sent">
         <div className="crop-label">
-          IMAGE EXACTE → GEMINI {sentPreview ? `(${ZONE_LABEL[sentPreview.zone]})` : ''}
+          IMAGE ENVOYÉE {sentPreview ? `(${ZONE_LABEL[sentPreview.zone]})` : ''}
         </div>
         {sentPreview ? (
           <>
@@ -663,7 +705,6 @@ export function CameraPage() {
             />
             <div className="presence-meta">
               {sentPreview.width}×{sentPreview.height} · JPEG · {sentPreview.bytes} bytes
-              {httpStatus != null ? ` · HTTP ${httpStatus}` : ''}
             </div>
           </>
         ) : (
@@ -672,6 +713,28 @@ export function CameraPage() {
       </div>
 
       <div className="diag-panel">
+        <div className="diag-row">
+          <span>VISION</span>
+          <strong className={providerInfo.vision === 'ONLINE' ? 'ok' : 'bad'}>
+            {providerInfo.vision}
+          </strong>
+        </div>
+        <div className="diag-row">
+          <span>MODEL</span>
+          <strong>{providerInfo.model}</strong>
+        </div>
+        <div className="diag-row">
+          <span>MODEL STATUS</span>
+          <strong className={providerInfo.modelStatus === 'AVAILABLE' ? 'ok' : 'bad'}>
+            {providerInfo.modelStatus}
+          </strong>
+        </div>
+        <div className="diag-row">
+          <span>HTTP</span>
+          <strong className={httpStatus === 200 ? 'ok' : httpStatus ? 'bad' : undefined}>
+            {httpStatus ?? '—'}
+          </strong>
+        </div>
         <div className="diag-row">
           <span>FPS</span>
           <strong>{fps || '—'}</strong>
@@ -689,8 +752,12 @@ export function CameraPage() {
           <strong>{timing.geminiMs} ms</strong>
         </div>
         <div className="diag-row">
-          <span>TOTAL</span>
-          <strong>{timing.totalMs} ms</strong>
+          <span>TOTAL LATENCY</span>
+          <strong>
+            {timing.totalMs
+              ? `${(timing.totalMs / 1000).toFixed(3)} s`
+              : '—'}
+          </strong>
         </div>
         <div className="diag-row">
           <span>API CALLS</span>
@@ -710,9 +777,16 @@ export function CameraPage() {
 
       <p style={{ margin: 0, fontSize: '0.85rem' }}>{diag}</p>
 
+      {parsedLine && (
+        <div className="diag-log">
+          <div style={{ color: '#d4b56a' }}>PARSED</div>
+          <pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{parsedLine}</pre>
+        </div>
+      )}
+
       {rawResponse && (
         <div className="diag-log">
-          <div style={{ color: '#d4b56a' }}>RAW GEMINI</div>
+          <div style={{ color: '#d4b56a' }}>RAW RESPONSE</div>
           <pre style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{rawResponse}</pre>
         </div>
       )}
