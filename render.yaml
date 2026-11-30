@@ -23,7 +23,7 @@ services:
       - key: DATA_DIR
         value: ./data
       - key: VISION_MODE
-        value: DEBUG
+        value: GAME
       - key: VISION_PROVIDER
         value: gemini
       - key: GEMINI_MODEL

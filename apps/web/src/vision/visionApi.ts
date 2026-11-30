@@ -76,30 +76,6 @@ export async function fetchVisionStatus() {
   }>;
 }
 
-/** TEST 1 — no camera, no Gemini. Same path as real detection. */
-export async function injectDebugCard(
-  sessionId: string,
-  zone: VisionZoneKey = 'PLAYER_1',
-  card: string | { rank: string; suit: string } = 'AH',
-) {
-  const res = await fetch(`${CONFIG.apiUrl}/api/debug/add-card`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId, zone, card, source: 'TEST' }),
-  });
-  const json = await res.json();
-  return { httpStatus: res.status, ...json } as {
-    httpStatus: number;
-    ok: boolean;
-    reason?: string;
-    autoStartedRound?: boolean;
-    expected?: unknown;
-    pipeline?: string[];
-    state?: unknown;
-    error?: string;
-  };
-}
-
 /** Local presence cleared — no Gemini. */
 export async function clearVisionZone(sessionId: string, zone: VisionZoneKey) {
   const res = await fetch(`${CONFIG.apiUrl}/api/vision/clear-zone`, {
@@ -145,28 +121,34 @@ export async function analyzeZoneCrop(
 }
 
 /**
- * Build the EXACT JPEG that will be posted to Gemini.
- * Light upscale if crop is tiny; high JPEG quality; no destructive filters.
+ * High-quality zone crop for Vision AI.
+ * Upscale small ROIs; keep aspect; JPEG quality high; light contrast only.
  */
 export function buildCropPacket(
   source: HTMLCanvasElement,
   rect: { x: number; y: number; w: number; h: number },
-  quality = 0.92,
+  quality = 0.95,
 ): CropPacket {
   const t0 = performance.now();
   const rw = Math.max(8, Math.round(rect.w));
   const rh = Math.max(8, Math.round(rect.h));
-  // Target ~480 on long side for Flash readability without huge payloads
   const long = Math.max(rw, rh);
-  const scale = long < 280 ? 480 / long : long > 640 ? 640 / long : 1;
+  // Prefer readable card detail for Flash: ~720–960 on long side
+  let scale = 1;
+  if (long < 400) scale = 720 / long;
+  else if (long < 640) scale = 800 / long;
+  else if (long > 960) scale = 960 / long;
 
   const c = document.createElement('canvas');
-  c.width = Math.max(32, Math.round(rw * scale));
-  c.height = Math.max(32, Math.round(rh * scale));
+  c.width = Math.max(48, Math.round(rw * scale));
+  c.height = Math.max(48, Math.round(rh * scale));
   const ctx = c.getContext('2d')!;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
+  // Mild contrast — not destructive
+  ctx.filter = 'contrast(1.08) saturate(1.05)';
   ctx.drawImage(source, rect.x, rect.y, rect.w, rect.h, 0, 0, c.width, c.height);
+  ctx.filter = 'none';
 
   const dataUrl = c.toDataURL('image/jpeg', quality);
   const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
