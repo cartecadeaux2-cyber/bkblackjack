@@ -3,11 +3,9 @@ import { centroid, pointInRect, transformPoint } from './geometry.js';
 import type { CalibrationData, DetectionCandidate, Point2D, Rect } from './types.js';
 
 /**
- * Detect card-like quadrilaterals inside calibrated ROIs.
- * Uses luminance + edge energy + connected component bounding boxes
- * with playing-card aspect ratio filtering (~1.4).
- *
- * Designed for ImageData frames from getImageData (camera).
+ * Detect bright card-like blobs inside calibrated ROIs.
+ * Felt (green) is rejected; white/cream faces kept. Works for cards
+ * rotated at arbitrary angles (AABB + wide aspect tolerance).
  */
 export class CardDetector {
   detect(
@@ -15,25 +13,29 @@ export class CardDetector {
     calibration: CalibrationData | null,
     zonesFilter?: ZoneId[],
   ): DetectionCandidate[] {
-    const results: DetectionCandidate[] = [];
     if (!calibration) {
-      // Full-frame fallback (lower priority path)
-      return this.detectInRect(frame, { x: 0, y: 0, w: frame.width, h: frame.height }, null);
+      return this.detectInRect(
+        frame,
+        { x: 0, y: 0, w: frame.width, h: frame.height },
+        null,
+      );
     }
 
-    const zoneIds = (zonesFilter ??
-      (Object.keys(calibration.zones) as ZoneId[])).filter(
-      (z) => !z.startsWith('BET_'),
-    );
+    const zoneIds = (
+      zonesFilter ?? (Object.keys(calibration.zones) as ZoneId[])
+    ).filter((z) => !z.startsWith('BET_'));
 
+    const results: DetectionCandidate[] = [];
     for (const zone of zoneIds) {
       const tableRect = calibration.zones[zone];
       if (!tableRect) continue;
-      const imageRect = tableRectToImage(tableRect, calibration);
+      // Pad ROI so cards near zone edges still count
+      const padded = padRect(tableRect, 0.12);
+      const imageRect = tableRectToImage(padded, calibration);
       const local = this.detectInRect(frame, imageRect, zone);
       results.push(...local);
     }
-    return results;
+    return nms(results, 0.35);
   }
 
   private detectInRect(
@@ -42,14 +44,16 @@ export class CardDetector {
     zone: ZoneId | null,
   ): DetectionCandidate[] {
     const clamped = clampRect(roi, frame.width, frame.height);
-    if (clamped.w < 20 || clamped.h < 20) return [];
+    if (clamped.w < 16 || clamped.h < 16) return [];
 
-    const mask = buildInkMask(frame, clamped);
+    const mask = buildCardMask(frame, clamped);
     const components = connectedComponents(mask, clamped.w, clamped.h);
     const out: DetectionCandidate[] = [];
+    const minArea = Math.max(180, (clamped.w * clamped.h) * 0.008);
+    const maxArea = clamped.w * clamped.h * 0.9;
 
     for (const c of components) {
-      if (c.area < 400 || c.area > clamped.w * clamped.h * 0.85) continue;
+      if (c.area < minArea || c.area > maxArea) continue;
       const bbox: Rect = {
         x: clamped.x + c.minX,
         y: clamped.y + c.minY,
@@ -57,10 +61,13 @@ export class CardDetector {
         h: c.maxY - c.minY + 1,
       };
       const ar = bbox.h / (bbox.w || 1);
-      // Playing card ≈ 1.4 portrait; allow landscape if rotated
-      const portrait = ar >= 1.15 && ar <= 1.85;
-      const landscape = 1 / ar >= 1.15 && 1 / ar <= 1.85;
-      if (!portrait && !landscape) continue;
+      // Any orientation: portrait, landscape, or near-square (angled card AABB)
+      const ok =
+        (ar >= 0.55 && ar <= 2.2) ||
+        (1 / ar >= 0.55 && 1 / ar <= 2.2);
+      if (!ok) continue;
+      // Reject tiny thin noise
+      if (bbox.w < 14 || bbox.h < 14) continue;
 
       const corners: Point2D[] = [
         { x: bbox.x, y: bbox.y },
@@ -80,9 +87,14 @@ export class CardDetector {
       });
     }
 
-    // Non-max suppression for overlaps
-    return nms(out, 0.4);
+    return out;
   }
+}
+
+function padRect(r: Rect, frac: number): Rect {
+  const px = r.w * frac;
+  const py = r.h * frac;
+  return { x: r.x - px, y: r.y - py, w: r.w + 2 * px, h: r.h + 2 * py };
 }
 
 function tableRectToImage(r: Rect, cal: CalibrationData): Rect {
@@ -94,11 +106,12 @@ function tableRectToImage(r: Rect, cal: CalibrationData): Rect {
   ].map((p) => transformPoint(cal.inverseHomography, p));
   const xs = corners.map((p) => p.x);
   const ys = corners.map((p) => p.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  return {
+    x: Math.min(...xs),
+    y: Math.min(...ys),
+    w: Math.max(...xs) - Math.min(...xs),
+    h: Math.max(...ys) - Math.min(...ys),
+  };
 }
 
 function clampRect(r: Rect, w: number, h: number): Rect {
@@ -109,32 +122,33 @@ function clampRect(r: Rect, w: number, h: number): Rect {
   return { x, y, w: Math.max(0, x2 - x), h: Math.max(0, y2 - y) };
 }
 
-function buildInkMask(frame: ImageData, roi: Rect): Uint8Array {
+/** Bright non-green pixels = card face (felt is green). Stride 2 for speed. */
+function buildCardMask(frame: ImageData, roi: Rect): Uint8Array {
   const mask = new Uint8Array(roi.w * roi.h);
-  // Adaptive: mark pixels significantly darker than local ROI mean (card edges / ink)
-  let sum = 0;
-  const luminances = new Float32Array(roi.w * roi.h);
-  for (let y = 0; y < roi.h; y++) {
-    for (let x = 0; x < roi.w; x++) {
+  const stride = 2;
+  for (let y = 0; y < roi.h; y += stride) {
+    for (let x = 0; x < roi.w; x += stride) {
       const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const L = 0.299 * frame.data[si] + 0.587 * frame.data[si + 1] + 0.114 * frame.data[si + 2];
-      luminances[y * roi.w + x] = L;
-      sum += L;
+      const r = frame.data[si];
+      const g = frame.data[si + 1];
+      const b = frame.data[si + 2];
+      const L = 0.299 * r + 0.587 * g + 0.114 * b;
+      // Green felt: G dominates and not too bright white
+      const isGreenFelt = g > r + 12 && g > b + 8 && L < 200;
+      const isCard = L > 145 && !isGreenFelt;
+      if (!isCard) continue;
+      for (let dy = 0; dy < stride && y + dy < roi.h; dy++) {
+        for (let dx = 0; dx < stride && x + dx < roi.w; dx++) {
+          mask[(y + dy) * roi.w + (x + dx)] = 1;
+        }
+      }
     }
   }
-  const mean = sum / luminances.length;
-  // Card face is bright; background felt is green/darker — threshold bright blobs
-  const thr = mean + 18;
-  for (let i = 0; i < luminances.length; i++) {
-    mask[i] = luminances[i] > thr ? 1 : 0;
-  }
-  // Morphological close (dilate then erode) 3x3
   return morphClose(mask, roi.w, roi.h);
 }
 
 function morphClose(mask: Uint8Array, w: number, h: number): Uint8Array {
-  const dil = morph(mask, w, h, true);
-  return morph(dil, w, h, false);
+  return morph(morph(mask, w, h, true), w, h, false);
 }
 
 function morph(mask: Uint8Array, w: number, h: number, dilate: boolean): Uint8Array {
@@ -148,8 +162,8 @@ function morph(mask: Uint8Array, w: number, h: number, dilate: boolean): Uint8Ar
           const ny = y + dy;
           if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
           const m = mask[ny * w + nx];
-          if (dilate) v = v || m;
-          else v = v && m;
+          if (dilate) v = v || m ? 1 : 0;
+          else v = v && m ? 1 : 0;
         }
       }
       out[y * w + x] = v ? 1 : 0;
@@ -182,15 +196,14 @@ function connectedComponents(mask: Uint8Array, w: number, h: number): Component[
       qy[tail] = y;
       tail++;
       seen[i] = 1;
-      let minX = x;
-      let maxX = x;
-      let minY = y;
-      let maxY = y;
-      let area = 0;
+      let minX = x,
+        maxX = x,
+        minY = y,
+        maxY = y,
+        area = 0;
       while (head < tail) {
         const cx = qx[head];
-        const cy = qy[head];
-        head++;
+        const cy = qy[head++];
         area++;
         minX = Math.min(minX, cx);
         maxX = Math.max(maxX, cx);
@@ -209,8 +222,7 @@ function connectedComponents(mask: Uint8Array, w: number, h: number): Component[
           if (!mask[ni] || seen[ni]) continue;
           seen[ni] = 1;
           qx[tail] = nx;
-          qy[tail] = ny;
-          tail++;
+          qy[tail++] = ny;
         }
       }
       comps.push({ minX, minY, maxX, maxY, area });
@@ -225,10 +237,16 @@ function nms(dets: DetectionCandidate[], thr: number): DetectionCandidate[] {
   for (const d of sorted) {
     let ok = true;
     for (const k of kept) {
-      const interX = Math.max(0, Math.min(d.bbox.x + d.bbox.w, k.bbox.x + k.bbox.w) - Math.max(d.bbox.x, k.bbox.x));
-      const interY = Math.max(0, Math.min(d.bbox.y + d.bbox.h, k.bbox.y + k.bbox.h) - Math.max(d.bbox.y, k.bbox.y));
+      const interX = Math.max(
+        0,
+        Math.min(d.bbox.x + d.bbox.w, k.bbox.x + k.bbox.w) - Math.max(d.bbox.x, k.bbox.x),
+      );
+      const interY = Math.max(
+        0,
+        Math.min(d.bbox.y + d.bbox.h, k.bbox.y + k.bbox.h) - Math.max(d.bbox.y, k.bbox.y),
+      );
       const inter = interX * interY;
-      const union = d.area + k.area - inter;
+      const union = d.bbox.w * d.bbox.h + k.bbox.w * k.bbox.h - inter;
       if (union > 0 && inter / union > thr) {
         ok = false;
         break;
@@ -244,8 +262,52 @@ export function zoneForPoint(
   calibration: CalibrationData,
 ): ZoneId | null {
   const tablePt = transformPoint(calibration.homography, p);
+  // Prefer player/dealer zones with small margin expansion
+  let best: ZoneId | null = null;
+  let bestDist = Infinity;
   for (const [zone, rect] of Object.entries(calibration.zones)) {
-    if (rect && pointInRect(tablePt, rect)) return zone as ZoneId;
+    if (!rect || zone.startsWith('BET_')) continue;
+    const expanded = padRect(rect, 0.08);
+    if (pointInRect(tablePt, expanded)) {
+      // Prefer exact containment; else nearest center
+      if (pointInRect(tablePt, rect)) return zone as ZoneId;
+      const cx = rect.x + rect.w / 2;
+      const cy = rect.y + rect.h / 2;
+      const d = (tablePt.x - cx) ** 2 + (tablePt.y - cy) ** 2;
+      if (d < bestDist) {
+        bestDist = d;
+        best = zone as ZoneId;
+      }
+    }
   }
-  return null;
+  return best;
+}
+
+/** Assign zone by max overlap of bbox with table zones (any orientation). */
+export function zoneForRect(
+  bbox: Rect,
+  calibration: CalibrationData,
+): ZoneId | null {
+  const corners = [
+    { x: bbox.x, y: bbox.y },
+    { x: bbox.x + bbox.w, y: bbox.y },
+    { x: bbox.x + bbox.w, y: bbox.y + bbox.h },
+    { x: bbox.x, y: bbox.y + bbox.h },
+    centroid(bbox),
+  ];
+  const votes = new Map<ZoneId, number>();
+  for (const p of corners) {
+    const z = zoneForPoint(p, calibration);
+    if (!z) continue;
+    votes.set(z, (votes.get(z) ?? 0) + 1);
+  }
+  let best: ZoneId | null = null;
+  let bestN = 0;
+  for (const [z, n] of votes) {
+    if (n > bestN) {
+      bestN = n;
+      best = z;
+    }
+  }
+  return best ?? zoneForPoint(centroid(bbox), calibration);
 }

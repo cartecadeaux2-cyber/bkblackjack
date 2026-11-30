@@ -60,18 +60,26 @@ export function CameraPage() {
       rafRef.current = requestAnimationFrame(loop);
       if (video.readyState < 2) return;
 
-      const targetW = 640;
+      const targetW = 480;
       const scale = targetW / video.videoWidth;
       const w = targetW;
       const h = Math.round(video.videoHeight * scale);
-      canvas.width = w;
-      canvas.height = h;
-      overlay.width = w;
-      overlay.height = h;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        overlay.width = w;
+        overlay.height = h;
+      }
       ctx.drawImage(video, 0, 0, w, h);
       const frame = ctx.getImageData(0, 0, w, h);
       const pipe = pipelineRef.current;
       if (!pipe) return;
+
+      // Auto-calibrate once if not yet done
+      if (!pipe.getCalibration() && corners) {
+        pipe.calibrateFromCorners(corners, { width: w, height: h });
+        setCalibrated(true);
+      }
 
       const result = pipe.processFrame(frame);
       setMetrics({

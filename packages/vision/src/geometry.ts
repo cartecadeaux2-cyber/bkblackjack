@@ -123,17 +123,18 @@ export function defaultTableZones(): {
   tableSize: { width: number; height: number };
   zones: Record<string, Rect>;
 } {
+  // Large zones: cards anywhere inside P1/P2/P3/DEALER (4×A4 felt).
   const tableSize = { width: 1000, height: 700 };
   return {
     tableSize,
     zones: {
-      DEALER: { x: 150, y: 40, w: 700, h: 180 },
-      PLAYER_1: { x: 40, y: 280, w: 280, h: 220 },
-      PLAYER_2: { x: 360, y: 280, w: 280, h: 220 },
-      PLAYER_3: { x: 680, y: 280, w: 280, h: 220 },
-      BET_1: { x: 100, y: 520, w: 160, h: 100 },
-      BET_2: { x: 420, y: 520, w: 160, h: 100 },
-      BET_3: { x: 740, y: 520, w: 160, h: 100 },
+      DEALER: { x: 80, y: 20, w: 840, h: 220 },
+      PLAYER_1: { x: 20, y: 250, w: 310, h: 260 },
+      PLAYER_2: { x: 345, y: 250, w: 310, h: 260 },
+      PLAYER_3: { x: 670, y: 250, w: 310, h: 260 },
+      BET_1: { x: 80, y: 530, w: 180, h: 120 },
+      BET_2: { x: 410, y: 530, w: 180, h: 120 },
+      BET_3: { x: 740, y: 530, w: 180, h: 120 },
     },
   };
 }

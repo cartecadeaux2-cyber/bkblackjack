@@ -34,40 +34,111 @@ export class CardClassifier {
   }
 
   classify(cardImage: ImageData): ClassificationResult {
-    if (this.isFaceDown(cardImage)) {
-      return { rank: null, suit: null, confidence: 0.95, isFaceDown: true };
+    // Try 4 orientations — cards may be placed in any rotation.
+    let best: ClassificationResult = {
+      rank: null,
+      suit: null,
+      confidence: 0,
+      isFaceDown: false,
+    };
+
+    let img = cardImage;
+    for (let rot = 0; rot < 4; rot++) {
+      if (rot > 0) img = rotate90CW(img);
+      // Also ensure portrait for index extraction (swap if landscape)
+      const oriented =
+        img.width > img.height * 1.15 ? rotate90CW(img) : img;
+
+      if (this.isFaceDown(oriented)) {
+        if (best.confidence < 0.95) {
+          best = { rank: null, suit: null, confidence: 0.95, isFaceDown: true };
+        }
+        continue;
+      }
+
+      const result = this.classifyUpright(oriented);
+      if (result.confidence > best.confidence) best = result;
+      // Early exit if very confident
+      if (best.confidence >= 0.92 && best.rank && best.suit) break;
     }
 
-    const index = extractIndexRoi(cardImage);
-    if (!index) {
-      return { rank: null, suit: null, confidence: 0.2, isFaceDown: false };
-    }
+    return best;
+  }
 
+  private classifyUpright(cardImage: ImageData): ClassificationResult {
     if (!this.bank) {
-      // Structural analysis without templates: color suit + ink density rank bins
-      return classifyHeuristic(index, cardImage);
+      return classifyHeuristic(cardImage);
     }
 
-    const gray = toGray(index);
-    const rankScores = scoreAgainst(gray, this.bank.ranks, this.bank.patchW, this.bank.patchH);
-    const suitRoi = extractSuitRoi(cardImage) ?? index;
-    const suitGray = toGray(suitRoi);
-    const suitScores = scoreAgainst(suitGray, this.bank.suits, this.bank.patchW, this.bank.patchH);
+    // Index can sit in any corner depending on rotation — try all 4.
+    let bestRank: { key: string; score: number } | null = null;
+    let bestSuit: { key: string; score: number } | null = null;
 
-    const bestRank = topEntry(rankScores);
-    const bestSuit = topEntry(suitScores);
+    for (const index of extractAllCornerIndexes(cardImage)) {
+      const gray = toGray(index);
+      const rankScores = scoreAgainst(
+        gray,
+        this.bank.ranks,
+        this.bank.patchW,
+        this.bank.patchH,
+        index.width,
+        index.height,
+      );
+      const top = topEntry(rankScores);
+      if (top && (!bestRank || top.score > bestRank.score)) bestRank = top;
+    }
+
+    const suitRoi = extractSuitRoi(cardImage) ?? extractIndexRoi(cardImage);
+    if (suitRoi) {
+      const suitScores = scoreAgainst(
+        toGray(suitRoi),
+        this.bank.suits,
+        this.bank.patchW,
+        this.bank.patchH,
+        suitRoi.width,
+        suitRoi.height,
+      );
+      bestSuit = topEntry(suitScores);
+    }
+
+    // Suit color family as soft prior (red vs black)
+    const colorHint = estimateColorFamily(cardImage);
+    if (bestSuit && colorHint) {
+      const isRed =
+        bestSuit.key === 'HEARTS' || bestSuit.key === 'DIAMONDS';
+      if ((colorHint === 'RED' && !isRed) || (colorHint === 'BLACK' && isRed)) {
+        bestSuit = { ...bestSuit, score: bestSuit.score * 0.85 };
+      }
+    }
+
     if (!bestRank || !bestSuit) {
-      return { rank: null, suit: null, confidence: 0.1, isFaceDown: false };
+      return { rank: null, suit: null, confidence: 0.15, isFaceDown: false };
     }
 
-    const confidence = Math.min(bestRank.score, bestSuit.score);
     return {
       rank: bestRank.key as Rank,
       suit: bestSuit.key as Suit,
-      confidence,
+      confidence: Math.min(bestRank.score, bestSuit.score),
       isFaceDown: false,
     };
   }
+}
+
+export function rotate90CW(img: ImageData): ImageData {
+  const out = new ImageData(img.height, img.width);
+  for (let y = 0; y < img.height; y++) {
+    for (let x = 0; x < img.width; x++) {
+      const si = (y * img.width + x) * 4;
+      const dx = img.height - 1 - y;
+      const dy = x;
+      const di = (dy * out.width + dx) * 4;
+      out.data[di] = img.data[si];
+      out.data[di + 1] = img.data[si + 1];
+      out.data[di + 2] = img.data[si + 2];
+      out.data[di + 3] = 255;
+    }
+  }
+  return out;
 }
 
 function isFaceDown(img: ImageData): boolean {
@@ -95,16 +166,28 @@ function isFaceDown(img: ImageData): boolean {
 }
 
 function extractIndexRoi(img: ImageData): ImageData | null {
-  // Top-left ~18% × 28% of card
-  const w = Math.max(8, Math.floor(img.width * 0.18));
-  const h = Math.max(12, Math.floor(img.height * 0.28));
-  return crop(img, { x: 2, y: 2, w, h });
+  const w = Math.max(8, Math.floor(img.width * 0.22));
+  const h = Math.max(12, Math.floor(img.height * 0.32));
+  return crop(img, { x: 1, y: 1, w, h });
+}
+
+function extractAllCornerIndexes(img: ImageData): ImageData[] {
+  const w = Math.max(8, Math.floor(img.width * 0.22));
+  const h = Math.max(12, Math.floor(img.height * 0.32));
+  const x2 = Math.max(0, img.width - w - 1);
+  const y2 = Math.max(0, img.height - h - 1);
+  return [
+    crop(img, { x: 1, y: 1, w, h }),
+    crop(img, { x: x2, y: 1, w, h }),
+    crop(img, { x: 1, y: y2, w, h }),
+    crop(img, { x: x2, y: y2, w, h }),
+  ];
 }
 
 function extractSuitRoi(img: ImageData): ImageData | null {
-  const w = Math.max(8, Math.floor(img.width * 0.18));
-  const h = Math.max(10, Math.floor(img.height * 0.18));
-  const y = Math.floor(img.height * 0.22);
+  const w = Math.max(8, Math.floor(img.width * 0.2));
+  const h = Math.max(10, Math.floor(img.height * 0.2));
+  const y = Math.floor(img.height * 0.2);
   return crop(img, { x: 2, y, w, h });
 }
 
@@ -190,10 +273,12 @@ function scoreAgainst(
   bank: Partial<Record<string, Float32Array>>,
   tw: number,
   th: number,
+  sw?: number,
+  sh?: number,
 ): Array<{ key: string; score: number }> {
-  // Infer source size from gray length — assume square-ish from crop; pass via resize to tw*th
-  const side = Math.sqrt(gray.length);
-  const resized = resizeGray(gray, Math.round(side), Math.round(gray.length / Math.round(side)), tw, th);
+  const width = sw ?? Math.round(Math.sqrt(gray.length));
+  const height = sh ?? Math.round(gray.length / width);
+  const resized = resizeGray(gray, width, height, tw, th);
   const scores: Array<{ key: string; score: number }> = [];
   for (const [key, tmpl] of Object.entries(bank)) {
     if (!tmpl) continue;
@@ -211,39 +296,30 @@ function topEntry(scores: Array<{ key: string; score: number }>) {
  * Fallback when templates not yet loaded: suit by ink color, rank by aspect of ink blob.
  * Lower confidence — engine may request confirmation.
  */
-function classifyHeuristic(index: ImageData, full: ImageData): ClassificationResult {
-  const suit = estimateSuitByColor(full);
-  // Without templates, rank cannot be reliably known — return null rank with low confidence
-  // rather than inventing. Caller marks NEEDS_CONFIRMATION.
-  void index;
+function classifyHeuristic(full: ImageData): ClassificationResult {
   void ALL_RANKS;
   void ALL_SUITS;
   return {
     rank: null,
-    suit,
-    confidence: suit ? 0.45 : 0.15,
+    suit: null,
+    confidence: 0.2,
     isFaceDown: false,
   };
 }
 
-function estimateSuitByColor(img: ImageData): Suit | null {
+function estimateColorFamily(img: ImageData): 'RED' | 'BLACK' | null {
   let red = 0;
   let dark = 0;
-  let n = 0;
-  for (let i = 0; i < img.data.length; i += 16) {
+  for (let i = 0; i < img.data.length; i += 20) {
     const r = img.data[i];
     const g = img.data[i + 1];
     const b = img.data[i + 2];
-    if (r + g + b > 600) continue; // skip white
-    n++;
-    if (r > g + 20 && r > b + 20) red++;
-    else dark++;
+    if (r + g + b > 580) continue;
+    if (r > g + 25 && r > b + 25) red++;
+    else if (r < 80 && g < 80 && b < 80) dark++;
   }
-  if (n < 10) return null;
-  // Cannot distinguish hearts/diamonds or clubs/spades without shape — return null suit
-  // rather than invent. Color channel only hints red vs black family.
-  if (red > dark) return null; // red family ambiguous
-  return null;
+  if (red + dark < 8) return null;
+  return red > dark ? 'RED' : 'BLACK';
 }
 
 /** Warp quad to a canonical rectangle using bilinear sampling (no OpenCV required). */

@@ -1,6 +1,6 @@
 import type { ZoneId } from '@bk/shared';
 import { buildCalibration, suggestTableCorners } from './calibration.js';
-import { CardDetector, zoneForPoint } from './cardDetector.js';
+import { CardDetector, zoneForRect } from './cardDetector.js';
 import {
   buildProceduralTemplates,
   CardClassifier,
@@ -24,32 +24,44 @@ export interface PipelineConfig {
 }
 
 const DEFAULT_CFG: PipelineConfig = {
-  confirmVotes: 3,
-  confirmConfidence: 0.82,
-  targetProcessWidth: 640,
-  maxFrameBudgetMs: 40,
+  confirmVotes: 2,
+  confirmConfidence: 0.72,
+  targetProcessWidth: 480,
+  maxFrameBudgetMs: 35,
 };
 
 /**
  * Full local CV pipeline for the camera phone.
- * Emits structured events only — never streams video upstream.
+ * Fast path: ROI-only detection, multi-orientation classify, light anti-flap.
  */
 export class VisionPipeline {
   private calibration: CalibrationData | null = null;
   private detector = new CardDetector();
   private markers = new MarkerDetector();
-  private cardTracker = new ObjectTracker();
-  private markerTrackerRed = new ObjectTracker();
-  private markerTrackerBlue = new ObjectTracker();
+  private cardTracker = new ObjectTracker({
+    stableFramesRequired: 2,
+    moveThresholdPx: 22,
+    iouThreshold: 0.2,
+    maxMissing: 10,
+  });
+  private markerTrackerRed = new ObjectTracker({
+    stableFramesRequired: 2,
+    moveThresholdPx: 25,
+  });
+  private markerTrackerBlue = new ObjectTracker({
+    stableFramesRequired: 2,
+    moveThresholdPx: 25,
+  });
   private classifier = new CardClassifier();
   private cfg: PipelineConfig;
   private lastTs = 0;
   private fps = 0;
+  private frameIndex = 0;
   private emittedCards = new Set<string>();
 
   constructor(cfg: Partial<PipelineConfig> = {}) {
     this.cfg = { ...DEFAULT_CFG, ...cfg };
-    this.classifier.setTemplates(buildProceduralTemplates());
+    this.classifier.setTemplates(buildProceduralTemplates(24, 36));
   }
 
   getCalibration(): CalibrationData | null {
@@ -84,32 +96,64 @@ export class VisionPipeline {
     this.emittedCards.clear();
   }
 
-  processFrame(frame: ImageData, now = (typeof performance !== 'undefined' ? performance.now() : Date.now())): VisionFrameResult {
+  processFrame(
+    frame: ImageData,
+    now = typeof performance !== 'undefined' ? performance.now() : Date.now(),
+  ): VisionFrameResult {
     const t0 = now;
-    const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const nowMs = () =>
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
     const events: VisionEvent[] = [];
+    this.frameIndex += 1;
 
-    // Card detections in ROIs
     const cardDets = this.detector.detect(frame, this.calibration);
-    // Re-associate zone via centroid if needed
     if (this.calibration) {
       for (const d of cardDets) {
-        d.zone = zoneForPoint(d.centroid, this.calibration) ?? d.zone;
+        d.zone = zoneForRect(d.bbox, this.calibration) ?? d.zone;
       }
     }
 
     const cards = this.cardTracker.update(cardDets, 'CARD');
 
-    for (const track of cards) {
-      if (track.status === 'MOVING') continue;
-      if (!track.zone || track.zone.startsWith('BET_')) continue;
+    // Classify at most 3 tracks per frame (budget) — prefer new/candidate
+    const toClassify = cards
+      .filter(
+        (t) =>
+          t.status !== 'MOVING' &&
+          t.zone &&
+          !t.zone.startsWith('BET_') &&
+          t.status !== 'CONFIRMED',
+      )
+      .slice(0, 3);
 
-      const warped = warpQuadToRect(frame, [
-        { x: track.bbox.x, y: track.bbox.y },
-        { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
-        { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
-        { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
-      ], 120, 180);
+    // Still refresh confirmed occasionally every 8 frames
+    if (this.frameIndex % 8 === 0) {
+      for (const t of cards) {
+        if (t.status === 'CONFIRMED' && toClassify.length < 3) toClassify.push(t);
+      }
+    }
+
+    for (const track of toClassify) {
+      if (!track.zone) continue;
+
+      const warped = warpQuadToRect(
+        frame,
+        track.bbox.w >= track.bbox.h
+          ? [
+              { x: track.bbox.x, y: track.bbox.y },
+              { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
+              { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
+              { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
+            ]
+          : [
+              { x: track.bbox.x, y: track.bbox.y },
+              { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
+              { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
+              { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
+            ],
+        96,
+        140,
+      );
 
       const cls = this.classifier.classify(warped);
       const status = this.cardTracker.setClassification(
@@ -124,10 +168,11 @@ export class VisionPipeline {
 
       const emitKey = `${track.trackingId}:${status}:${cls.rank}:${cls.suit}`;
       if (
-        (status === 'CONFIRMED' || status === 'HIDDEN' || status === 'NEEDS_CONFIRMATION') &&
+        (status === 'CONFIRMED' ||
+          status === 'HIDDEN' ||
+          status === 'NEEDS_CONFIRMATION') &&
         !this.emittedCards.has(emitKey)
       ) {
-        // Only emit CONFIRMED once per identity
         if (status === 'CONFIRMED') {
           const idKey = `${track.trackingId}:CONFIRMED`;
           if (this.emittedCards.has(idKey)) continue;
@@ -148,16 +193,22 @@ export class VisionPipeline {
       }
     }
 
-    // Markers
-    const { red, blue } = this.markers.detect(frame, this.calibration);
-    const redTracks = this.markerTrackerRed.update(red, 'MARKER_RED');
-    const blueTracks = this.markerTrackerBlue.update(blue, 'MARKER_BLUE');
+    // Markers every other frame (cheaper)
+    let redTracks = this.markerTrackerRed.getTracks().filter((t) => t.kind === 'MARKER_RED');
+    let blueTracks = this.markerTrackerBlue
+      .getTracks()
+      .filter((t) => t.kind === 'MARKER_BLUE');
+
+    if (this.frameIndex % 2 === 0) {
+      const { red, blue } = this.markers.detect(frame, this.calibration);
+      redTracks = this.markerTrackerRed.update(red, 'MARKER_RED');
+      blueTracks = this.markerTrackerBlue.update(blue, 'MARKER_BLUE');
+    }
 
     for (const t of redTracks) {
       if (t.emittedAction) continue;
-      if (t.status !== 'CANDIDATE' && t.stableFrames < 4) continue;
+      if (t.stableFrames < 2) continue;
       if (!t.zone?.startsWith('PLAYER_')) continue;
-      t.status = 'CONFIRMED';
       this.markerTrackerRed.markActionEmitted(t.trackingId);
       events.push({
         type: 'MARKER_ACTION',
@@ -171,9 +222,8 @@ export class VisionPipeline {
 
     for (const t of blueTracks) {
       if (t.emittedAction) continue;
-      if (t.status !== 'CANDIDATE' && t.stableFrames < 4) continue;
+      if (t.stableFrames < 2) continue;
       if (!t.zone?.startsWith('PLAYER_')) continue;
-      t.status = 'CONFIRMED';
       this.markerTrackerBlue.markActionEmitted(t.trackingId);
       events.push({
         type: 'MARKER_ACTION',
@@ -192,20 +242,19 @@ export class VisionPipeline {
     }
     this.lastTs = now;
 
-    const metrics: FrameMetrics = {
-      fps: Math.round(this.fps * 10) / 10,
-      latencyMs: Math.round(latencyMs * 10) / 10,
-      processedRois: this.calibration
-        ? Object.keys(this.calibration.zones).filter((z) => !z.startsWith('BET_')).length
-        : 1,
-      detections: cardDets.length,
-      tracks: cards.length,
-    };
-
     return {
       cards,
       markers: [...redTracks, ...blueTracks],
-      metrics,
+      metrics: {
+        fps: Math.round(this.fps * 10) / 10,
+        latencyMs: Math.round(latencyMs * 10) / 10,
+        processedRois: this.calibration
+          ? Object.keys(this.calibration.zones).filter((z) => !z.startsWith('BET_'))
+              .length
+          : 1,
+        detections: cardDets.length,
+        tracks: cards.length,
+      } satisfies FrameMetrics,
       events,
     };
   }
