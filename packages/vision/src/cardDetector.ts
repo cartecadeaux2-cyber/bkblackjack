@@ -25,12 +25,14 @@ export class CardDetector {
       zonesFilter ?? (Object.keys(calibration.zones) as ZoneId[])
     ).filter((z) => !z.startsWith('BET_'));
 
+    // Manual taps are already exact — tiny pad only. Auto zones need more slack.
+    const padFrac = calibration.manualImageZones ? 0.03 : 0.12;
+
     const results: DetectionCandidate[] = [];
     for (const zone of zoneIds) {
       const tableRect = calibration.zones[zone];
       if (!tableRect) continue;
-      // Pad ROI so cards near zone edges still count
-      const padded = padRect(tableRect, 0.12);
+      const padded = padRect(tableRect, padFrac);
       const imageRect = tableRectToImage(padded, calibration);
       const local = this.detectInRect(frame, imageRect, zone);
       results.push(...local);

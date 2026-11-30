@@ -17,10 +17,13 @@ export interface CalibrationData {
   homography: number[];
   /** Inverse: table → image */
   inverseHomography: number[];
+  /** Zone rects in the same space as homography destination (often = image px). */
   zones: Partial<Record<ZoneId, Rect>>;
   imageSize: { width: number; height: number };
   tableSize: { width: number; height: number };
   calibratedAt: number;
+  /** True when zones were tapped manually in image space (identity H). */
+  manualImageZones?: boolean;
 }
 
 export interface DetectionCandidate {

@@ -1,7 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { VisionPipeline, type Point2D } from '@bk/vision';
+import type { ZoneId } from '@bk/shared';
+import {
+  VisionPipeline,
+  normalizeRect,
+  type Point2D,
+  type Rect,
+} from '@bk/vision';
 import { useSessionSocket } from '../hooks/useSessionSocket';
+
+type ZoneKey = 'DEALER' | 'PLAYER_1' | 'PLAYER_2' | 'PLAYER_3';
+
+const ZONE_ORDER: ZoneKey[] = ['DEALER', 'PLAYER_1', 'PLAYER_2', 'PLAYER_3'];
+
+const ZONE_LABEL: Record<ZoneKey, string> = {
+  DEALER: 'BANQUE',
+  PLAYER_1: 'P1',
+  PLAYER_2: 'P2',
+  PLAYER_3: 'P3',
+};
+
+const ZONE_COLOR: Record<ZoneKey, string> = {
+  DEALER: '#d4b56a',
+  PLAYER_1: '#3d9b6e',
+  PLAYER_2: '#3a7bd5',
+  PLAYER_3: '#c45c5c',
+};
 
 export function CameraPage() {
   const { sessionId = '' } = useParams();
@@ -10,25 +34,44 @@ export function CameraPage() {
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const pipelineRef = useRef<VisionPipeline | null>(null);
   const rafRef = useRef<number>(0);
+  const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
+
   const [running, setRunning] = useState(false);
   const [metrics, setMetrics] = useState({ fps: 0, latencyMs: 0, detections: 0, tracks: 0 });
-  const [calibrated, setCalibrated] = useState(false);
-  const [diag, setDiag] = useState('Idle');
-  const [corners, setCorners] = useState<[Point2D, Point2D, Point2D, Point2D] | null>(null);
-  const dragIndex = useRef<number | null>(null);
+  const [locked, setLocked] = useState(false);
+  const [diag, setDiag] = useState('Démarre la caméra, puis définis les zones');
+  const [stepIndex, setStepIndex] = useState(0);
+  const [tapPhase, setTapPhase] = useState<'TL' | 'BR'>('TL');
+  const [firstTap, setFirstTap] = useState<Point2D | null>(null);
+  const [zones, setZones] = useState<Partial<Record<ZoneKey, Rect>>>({});
+  const [previewCorner, setPreviewCorner] = useState<Point2D | null>(null);
 
   const { connected, emitCard, emitMarker, emitMetrics, emitCalibration } = useSessionSocket(
     sessionId.toUpperCase(),
     'CAMERA',
   );
 
+  const currentZone = ZONE_ORDER[stepIndex] as ZoneKey | undefined;
+  const allZonesReady = ZONE_ORDER.every((z) => zones[z]);
+
+  const stepHelp = useMemo(() => {
+    if (locked) return 'Zones verrouillées — détection active';
+    if (!currentZone) return 'Toutes les zones sont prêtes — VERROUILLER';
+    const label = ZONE_LABEL[currentZone];
+    if (tapPhase === 'TL') {
+      return `Étape ${stepIndex + 1}/4 — ${label} : touche le coin HAUT-GAUCHE`;
+    }
+    return `Étape ${stepIndex + 1}/4 — ${label} : touche le coin BAS-DROIT`;
+  }, [locked, currentZone, tapPhase, stepIndex]);
+
   useEffect(() => {
     pipelineRef.current = new VisionPipeline();
-    return () => {
-      cancelAnimationFrame(rafRef.current);
-      pipelineRef.current = null;
-    };
+    zonesRef.current = zones;
   }, []);
+
+  useEffect(() => {
+    zonesRef.current = zones;
+  }, [zones]);
 
   const startCamera = useCallback(async () => {
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -45,7 +88,61 @@ export function CameraPage() {
       await videoRef.current.play();
     }
     setRunning(true);
+    setDiag('Caméra OK — définis BANQUE puis P1 P2 P3');
   }, []);
+
+  const lockZones = useCallback(() => {
+    const pipe = pipelineRef.current;
+    const canvas = canvasRef.current;
+    if (!pipe || !canvas) return;
+    if (!ZONE_ORDER.every((z) => zones[z])) {
+      setDiag('Il manque une zone — finis les 4 rectangles');
+      return;
+    }
+    const payload: Partial<Record<ZoneId, Rect>> = {
+      DEALER: zones.DEALER,
+      PLAYER_1: zones.PLAYER_1,
+      PLAYER_2: zones.PLAYER_2,
+      PLAYER_3: zones.PLAYER_3,
+    };
+    const cal = pipe.calibrateFromImageZones(payload, {
+      width: canvas.width,
+      height: canvas.height,
+    });
+    setLocked(true);
+    setDiag('Zones verrouillées — posez des cartes');
+    emitCalibration({
+      homography: cal.homography,
+      zones: cal.zones,
+      imageSize: cal.imageSize,
+      manualImageZones: true,
+    });
+    try {
+      localStorage.setItem(
+        `bk_zones_${sessionId.toUpperCase()}`,
+        JSON.stringify({ zones, imageSize: cal.imageSize }),
+      );
+    } catch {
+      /* ignore */
+    }
+  }, [zones, emitCalibration, sessionId]);
+
+  const resetZones = useCallback(() => {
+    pipelineRef.current?.setCalibration(null);
+    pipelineRef.current?.resetTracking();
+    setZones({});
+    setStepIndex(0);
+    setTapPhase('TL');
+    setFirstTap(null);
+    setPreviewCorner(null);
+    setLocked(false);
+    setDiag('Recalibrage — touche coin HAUT-GAUCHE de la BANQUE');
+    try {
+      localStorage.removeItem(`bk_zones_${sessionId.toUpperCase()}`);
+    } catch {
+      /* ignore */
+    }
+  }, [sessionId]);
 
   useEffect(() => {
     if (!running) return;
@@ -75,12 +172,6 @@ export function CameraPage() {
       const pipe = pipelineRef.current;
       if (!pipe) return;
 
-      // Auto-calibrate once if not yet done
-      if (!pipe.getCalibration() && corners) {
-        pipe.calibrateFromCorners(corners, { width: w, height: h });
-        setCalibrated(true);
-      }
-
       const result = pipe.processFrame(frame);
       setMetrics({
         fps: result.metrics.fps,
@@ -89,56 +180,43 @@ export function CameraPage() {
         tracks: result.metrics.tracks,
       });
 
-      // Overlay
       octx.clearRect(0, 0, w, h);
-      if (corners) {
-        octx.strokeStyle = '#d4b56a';
-        octx.lineWidth = 2;
-        octx.beginPath();
-        octx.moveTo(corners[0].x, corners[0].y);
-        for (let i = 1; i < 4; i++) octx.lineTo(corners[i].x, corners[i].y);
-        octx.closePath();
-        octx.stroke();
-        corners.forEach((c, i) => {
-          octx.fillStyle = '#d4b56a';
-          octx.beginPath();
-          octx.arc(c.x, c.y, 8, 0, Math.PI * 2);
-          octx.fill();
-          octx.fillStyle = '#000';
-          octx.font = '12px sans-serif';
-          octx.fillText(String(i + 1), c.x - 3, c.y + 4);
-        });
-      }
 
-      const cal = pipe.getCalibration();
-      if (cal) {
-        octx.strokeStyle = 'rgba(61,155,110,0.7)';
-        for (const [zone, rect] of Object.entries(cal.zones)) {
-          if (!rect || zone.startsWith('BET_')) continue;
-          // project table rect corners roughly via inverse H center only — draw bbox via transform of corners
-          const pts = [
-            { x: rect.x, y: rect.y },
-            { x: rect.x + rect.w, y: rect.y },
-            { x: rect.x + rect.w, y: rect.y + rect.h },
-            { x: rect.x, y: rect.y + rect.h },
-          ].map((p) => {
-            const H = cal.inverseHomography;
-            const x = H[0] * p.x + H[1] * p.y + H[2];
-            const y = H[3] * p.x + H[4] * p.y + H[5];
-            const ww = H[6] * p.x + H[7] * p.y + H[8];
-            return { x: x / ww, y: y / ww };
-          });
-          octx.beginPath();
-          octx.moveTo(pts[0].x, pts[0].y);
-          pts.slice(1).forEach((p) => octx.lineTo(p.x, p.y));
-          octx.closePath();
-          octx.stroke();
-          octx.fillStyle = 'rgba(232,240,234,0.85)';
+      // Draw defined / locked zones
+      const zmap = zonesRef.current;
+      for (const key of ZONE_ORDER) {
+        const rect = zmap[key];
+        if (!rect) continue;
+        octx.strokeStyle = ZONE_COLOR[key];
+        octx.lineWidth = locked ? 3 : 2;
+        octx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+        octx.fillStyle = ZONE_COLOR[key] + '33';
+        octx.fillRect(rect.x, rect.y, rect.w, rect.h);
+        octx.fillStyle = ZONE_COLOR[key];
+        octx.font = 'bold 14px Outfit, sans-serif';
+        octx.fillText(ZONE_LABEL[key], rect.x + 6, rect.y + 18);
+        if (locked) {
           octx.font = '11px Outfit, sans-serif';
-          octx.fillText(zone.replace('PLAYER_', 'P'), pts[0].x + 4, pts[0].y + 14);
+          octx.fillText('LOCK', rect.x + 6, rect.y + 34);
         }
       }
 
+      // Preview first tap + rubber band
+      if (firstTap && !locked) {
+        octx.fillStyle = '#fff';
+        octx.beginPath();
+        octx.arc(firstTap.x, firstTap.y, 6, 0, Math.PI * 2);
+        octx.fill();
+        if (previewCorner) {
+          const r = normalizeRect(firstTap, previewCorner);
+          octx.strokeStyle = currentZone ? ZONE_COLOR[currentZone] : '#fff';
+          octx.setLineDash([6, 4]);
+          octx.strokeRect(r.x, r.y, r.w, r.h);
+          octx.setLineDash([]);
+        }
+      }
+
+      // Active card tracks
       for (const t of result.cards) {
         octx.strokeStyle =
           t.status === 'CONFIRMED'
@@ -146,21 +224,26 @@ export function CameraPage() {
             : t.status === 'NEEDS_CONFIRMATION'
               ? '#c45c5c'
               : '#d4b56a';
+        octx.lineWidth = 2;
         octx.strokeRect(t.bbox.x, t.bbox.y, t.bbox.w, t.bbox.h);
         const label = t.lastKnownCard
           ? `${t.lastKnownCard.rank}${t.lastKnownCard.suit[0]} ${Math.round(t.confidence * 100)}%`
           : `${t.status}`;
-        octx.fillStyle = 'rgba(0,0,0,0.65)';
-        octx.fillRect(t.bbox.x, t.bbox.y - 16, Math.min(140, t.bbox.w), 16);
+        octx.fillStyle = 'rgba(0,0,0,0.7)';
+        octx.fillRect(t.bbox.x, Math.max(0, t.bbox.y - 16), Math.min(160, t.bbox.w + 40), 16);
         octx.fillStyle = '#e8f0ea';
         octx.font = '11px monospace';
-        octx.fillText(`${t.trackingId} ${label}`, t.bbox.x + 2, t.bbox.y - 4);
+        octx.fillText(
+          `${t.zone ?? '?'} ${label}`,
+          t.bbox.x + 2,
+          Math.max(12, t.bbox.y - 4),
+        );
       }
 
       for (const ev of result.events) {
         if (ev.type === 'CARD_UPDATE') {
           setDiag(
-            `Card ${ev.status} ${ev.zone} ${ev.rank ?? '?'}${ev.suit ?? ''} conf ${Math.round(ev.confidence * 100)}% id ${ev.trackingId}`,
+            `${ev.zone} → ${ev.status} ${ev.rank ?? '?'}${ev.suit ? '' : ''} ${Math.round(ev.confidence * 100)}%`,
           );
           emitCard(ev);
         } else if (ev.type === 'MARKER_ACTION') {
@@ -178,77 +261,89 @@ export function CameraPage() {
 
     rafRef.current = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [running, corners, emitCard, emitMarker, emitMetrics]);
+  }, [running, locked, firstTap, previewCorner, currentZone, emitCard, emitMarker, emitMetrics]);
 
-  function onPointer(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (!corners) return;
+  function canvasPoint(e: React.PointerEvent<HTMLCanvasElement>): Point2D {
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * e.currentTarget.width;
-    const y = ((e.clientY - rect.top) / rect.height) * e.currentTarget.height;
-    if (e.type === 'pointerdown') {
-      let best = 0;
-      let bestD = Infinity;
-      corners.forEach((c, i) => {
-        const d = Math.hypot(c.x - x, c.y - y);
-        if (d < bestD) {
-          bestD = d;
-          best = i;
-        }
-      });
-      if (bestD < 28) {
-        dragIndex.current = best;
-        e.currentTarget.setPointerCapture(e.pointerId);
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * e.currentTarget.width,
+      y: ((e.clientY - rect.top) / rect.height) * e.currentTarget.height,
+    };
+  }
+
+  function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (locked || !currentZone) return;
+    e.preventDefault();
+    const p = canvasPoint(e);
+    if (tapPhase === 'TL') {
+      setFirstTap(p);
+      setPreviewCorner(p);
+      setTapPhase('BR');
+      setDiag(`${ZONE_LABEL[currentZone]} : maintenant coin BAS-DROIT`);
+    } else if (firstTap) {
+      const rect = normalizeRect(firstTap, p);
+      if (rect.w < 20 || rect.h < 20) {
+        setDiag('Zone trop petite — recommence (haut-gauche)');
+        setFirstTap(null);
+        setPreviewCorner(null);
+        setTapPhase('TL');
+        return;
       }
-    } else if (e.type === 'pointermove' && dragIndex.current != null) {
-      const next = [...corners] as [Point2D, Point2D, Point2D, Point2D];
-      next[dragIndex.current] = { x, y };
-      setCorners(next);
-    } else if (e.type === 'pointerup') {
-      dragIndex.current = null;
+      setZones((prev) => ({ ...prev, [currentZone]: rect }));
+      setFirstTap(null);
+      setPreviewCorner(null);
+      setTapPhase('TL');
+      if (stepIndex < ZONE_ORDER.length - 1) {
+        setStepIndex((i) => i + 1);
+        setDiag(
+          `${ZONE_LABEL[currentZone]} OK → ${ZONE_LABEL[ZONE_ORDER[stepIndex + 1]]} : coin HAUT-GAUCHE`,
+        );
+      } else {
+        setStepIndex(ZONE_ORDER.length);
+        setDiag('4 zones prêtes — appuie sur VERROUILLER');
+      }
     }
   }
 
-  function doCalibrate() {
-    const pipe = pipelineRef.current;
-    const canvas = canvasRef.current;
-    if (!pipe || !canvas) return;
-    let c = corners;
-    if (!c) {
-      const frame = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
-      pipe.autoCalibrate(frame);
-      const suggested = [
-        { x: canvas.width * 0.08, y: canvas.height * 0.08 },
-        { x: canvas.width * 0.92, y: canvas.height * 0.08 },
-        { x: canvas.width * 0.92, y: canvas.height * 0.92 },
-        { x: canvas.width * 0.08, y: canvas.height * 0.92 },
-      ] as [Point2D, Point2D, Point2D, Point2D];
-      setCorners(suggested);
-      c = suggested;
+  function onPointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (locked || tapPhase !== 'BR' || !firstTap) return;
+    setPreviewCorner(canvasPoint(e));
+  }
+
+  function undoLast() {
+    if (locked) return;
+    if (tapPhase === 'BR' && firstTap) {
+      setFirstTap(null);
+      setPreviewCorner(null);
+      setTapPhase('TL');
+      return;
     }
-    const cal = pipe.calibrateFromCorners(c, {
-      width: canvas.width,
-      height: canvas.height,
-    });
-    if (cal) {
-      setCalibrated(true);
-      setDiag('Calibration OK');
-      emitCalibration({
-        homography: cal.homography,
-        zones: cal.zones,
-        imageSize: cal.imageSize,
+    if (stepIndex > 0) {
+      const prevZone = ZONE_ORDER[stepIndex - 1];
+      setZones((z) => {
+        const next = { ...z };
+        delete next[prevZone];
+        return next;
       });
-      pipe.resetTracking();
-    } else {
-      setDiag('Calibration échouée');
+      setStepIndex(stepIndex - 1);
+      setTapPhase('TL');
+      setFirstTap(null);
+      setDiag(`Corrige ${ZONE_LABEL[prevZone]} — coin HAUT-GAUCHE`);
+    } else if (zones.DEALER) {
+      setZones({});
+      setDiag('BANQUE — coin HAUT-GAUCHE');
     }
   }
 
   return (
     <div className="camera-shell">
-      <h1>CAMERA CONNECTED</h1>
+      <h1>CAMERA</h1>
       <div style={{ textAlign: 'center' }}>
         <span className={`status-pill ${connected ? 'ok' : 'bad'}`}>
           SESSION {sessionId.toUpperCase()}
+        </span>
+        <span className={`status-pill ${locked ? 'ok' : 'bad'}`} style={{ marginLeft: 8 }}>
+          {locked ? 'ZONES LOCK' : 'SETUP ZONES'}
         </span>
       </div>
 
@@ -258,11 +353,25 @@ export function CameraPage() {
         <canvas
           ref={overlayRef}
           className="overlay"
-          onPointerDown={onPointer}
-          onPointerMove={onPointer}
-          onPointerUp={onPointer}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          style={{ touchAction: 'none' }}
         />
       </div>
+
+      <p
+        style={{
+          margin: 0,
+          padding: '0.65rem 0.75rem',
+          borderRadius: 10,
+          background: locked ? 'rgba(61,155,110,0.2)' : 'rgba(212,181,106,0.15)',
+          border: `1px solid ${locked ? 'var(--ok)' : 'var(--gold)'}`,
+          fontWeight: 600,
+          fontSize: '0.95rem',
+        }}
+      >
+        {stepHelp}
+      </p>
 
       <div className="metrics">
         <div>
@@ -284,11 +393,6 @@ export function CameraPage() {
       </div>
 
       <p style={{ margin: 0, color: 'var(--muted)', fontSize: '0.85rem' }}>{diag}</p>
-      <p style={{ margin: 0, color: calibrated ? 'var(--ok)' : 'var(--gold)', fontSize: '0.85rem' }}>
-        {calibrated
-          ? 'Table calibrée — ROI actives'
-          : 'Ajustez les 4 coins puis CALIBRER'}
-      </p>
 
       <div className="actions">
         {!running && (
@@ -296,27 +400,17 @@ export function CameraPage() {
             Démarrer caméra
           </button>
         )}
-        <button className="btn" onClick={doCalibrate}>
-          CALIBRER
-        </button>
-        <button
-          className="btn"
-          onClick={() => {
-            pipelineRef.current?.resetTracking();
-            setDiag('Tracking reset — test détection');
-          }}
-        >
-          TEST DÉTECTION
-        </button>
-        <button
-          className="btn btn-ghost"
-          onClick={() => {
-            setCalibrated(false);
-            setCorners(null);
-            pipelineRef.current?.setCalibration(null);
-            setDiag('Recalibration requise');
-          }}
-        >
+        {!locked && allZonesReady && (
+          <button className="btn btn-primary" onClick={lockZones}>
+            VERROUILLER LES ZONES
+          </button>
+        )}
+        {!locked && (
+          <button className="btn" onClick={undoLast}>
+            ANNULER
+          </button>
+        )}
+        <button className="btn btn-ghost" onClick={resetZones}>
           RECALIBRER
         </button>
       </div>

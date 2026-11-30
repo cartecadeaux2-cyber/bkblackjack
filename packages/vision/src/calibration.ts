@@ -59,6 +59,35 @@ export function suggestTableCorners(frame: ImageData): [Point2D, Point2D, Point2
   ];
 }
 
+const IDENTITY_H = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+/**
+ * Build calibration from user-tapped rectangles in image pixels.
+ * Identity homography: zones are used directly as detection ROIs.
+ */
+export function buildCalibrationFromImageZones(input: {
+  imageSize: { width: number; height: number };
+  zones: Partial<Record<ZoneId, Rect>>;
+}): CalibrationData {
+  return {
+    homography: [...IDENTITY_H],
+    inverseHomography: [...IDENTITY_H],
+    zones: { ...input.zones },
+    imageSize: input.imageSize,
+    tableSize: { ...input.imageSize },
+    calibratedAt: Date.now(),
+    manualImageZones: true,
+  };
+}
+
+export function normalizeRect(a: Point2D, b: Point2D): Rect {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  const w = Math.abs(b.x - a.x);
+  const h = Math.abs(b.y - a.y);
+  return { x, y, w, h };
+}
+
 export function serializeCalibration(cal: CalibrationData): string {
   return JSON.stringify(cal);
 }

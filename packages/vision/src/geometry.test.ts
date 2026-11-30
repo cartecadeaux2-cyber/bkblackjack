@@ -125,6 +125,28 @@ describe('calibration', () => {
   });
 });
 
+import { buildCalibrationFromImageZones, normalizeRect } from './calibration.js';
+
+describe('manual image zones', () => {
+  it('normalizeRect order-independent', () => {
+    const r = normalizeRect({ x: 100, y: 200 }, { x: 40, y: 50 });
+    expect(r).toEqual({ x: 40, y: 50, w: 60, h: 150 });
+  });
+
+  it('locks tapped ROIs in image space', () => {
+    const cal = buildCalibrationFromImageZones({
+      imageSize: { width: 480, height: 640 },
+      zones: {
+        DEALER: { x: 40, y: 20, w: 400, h: 120 },
+        PLAYER_1: { x: 20, y: 200, w: 140, h: 160 },
+      },
+    });
+    expect(cal.manualImageZones).toBe(true);
+    expect(cal.zones.DEALER).toEqual({ x: 40, y: 20, w: 400, h: 120 });
+  });
+});
+
+
 describe('iou', () => {
   it('computes overlap', () => {
     expect(iou({ x: 0, y: 0, w: 10, h: 10 }, { x: 0, y: 0, w: 10, h: 10 })).toBe(1);

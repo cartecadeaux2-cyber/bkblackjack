@@ -1,5 +1,10 @@
 import type { ZoneId } from '@bk/shared';
-import { buildCalibration, suggestTableCorners } from './calibration.js';
+import {
+  buildCalibration,
+  buildCalibrationFromImageZones,
+  suggestTableCorners,
+} from './calibration.js';
+import type { Rect } from './types.js';
 import { CardDetector, zoneForRect } from './cardDetector.js';
 import {
   buildProceduralTemplates,
@@ -89,6 +94,17 @@ export class VisionPipeline {
     });
   }
 
+  /** Lock zones from user taps (image-pixel rectangles). */
+  calibrateFromImageZones(
+    zones: Partial<Record<ZoneId, Rect>>,
+    imageSize: { width: number; height: number },
+  ): CalibrationData {
+    const cal = buildCalibrationFromImageZones({ zones, imageSize });
+    this.calibration = cal;
+    this.resetTracking();
+    return cal;
+  }
+
   resetTracking(): void {
     this.cardTracker.reset();
     this.markerTrackerRed.reset();
@@ -105,6 +121,23 @@ export class VisionPipeline {
       typeof performance !== 'undefined' ? performance.now() : Date.now();
     const events: VisionEvent[] = [];
     this.frameIndex += 1;
+
+    // No detection until zones are locked
+    if (!this.calibration) {
+      const latencyMs = nowMs() - t0;
+      return {
+        cards: [],
+        markers: [],
+        metrics: {
+          fps: this.fps,
+          latencyMs,
+          processedRois: 0,
+          detections: 0,
+          tracks: 0,
+        },
+        events: [],
+      };
+    }
 
     const cardDets = this.detector.detect(frame, this.calibration);
     if (this.calibration) {
