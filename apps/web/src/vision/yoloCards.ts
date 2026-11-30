@@ -182,7 +182,19 @@ export class YoloCardModel {
     const all: YoloCardHit[] = [];
     try {
       for (const { zone, rect } of zones) {
-        const roi = clampRect(rect, frame.width, frame.height);
+        // Slight pad so cards near zone edges keep index corners in the crop
+        const padX = Math.max(12, Math.round(rect.w * 0.1));
+        const padY = Math.max(12, Math.round(rect.h * 0.1));
+        const roi = clampRect(
+          {
+            x: rect.x - padX,
+            y: rect.y - padY,
+            w: rect.w + padX * 2,
+            h: rect.h + padY * 2,
+          },
+          frame.width,
+          frame.height,
+        );
         if (roi.w < 16 || roi.h < 16) continue;
         const crop = cropImageData(frame, roi);
         const roiMean = meanLuma(crop, {

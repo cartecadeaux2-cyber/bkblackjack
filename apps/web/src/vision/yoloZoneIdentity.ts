@@ -61,9 +61,9 @@ export interface YoloIdentityConfig {
 }
 
 const DEFAULTS: YoloIdentityConfig = {
-  detectConf: 0.3,
-  voteConf: 0.38,
-  confirmConf: 0.42,
+  detectConf: 0.25,
+  voteConf: 0.34,
+  confirmConf: 0.4,
   confirmHits: 3,
   windowSize: 7,
   minIoU: 0.25,
@@ -450,14 +450,25 @@ function zoneLabel(z: ZoneKey): string {
   return 'P3';
 }
 
+/** Accept card if its center is in the zone, or enough of the box overlaps (edge cards). */
 function bboxMostlyInZone(box: Rect, zone: Rect): boolean {
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  if (
+    cx >= zone.x &&
+    cx <= zone.x + zone.w &&
+    cy >= zone.y &&
+    cy <= zone.y + zone.h
+  ) {
+    return true;
+  }
   const x1 = Math.max(box.x, zone.x);
   const y1 = Math.max(box.y, zone.y);
   const x2 = Math.min(box.x + box.w, zone.x + zone.w);
   const y2 = Math.min(box.y + box.h, zone.y + zone.h);
   const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
   const area = Math.max(1, box.w * box.h);
-  return inter / area >= 0.5;
+  return inter / area >= 0.28;
 }
 
 function iou(a: Rect, b: Rect): number {
