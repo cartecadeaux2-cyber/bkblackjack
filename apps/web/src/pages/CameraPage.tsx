@@ -449,11 +449,16 @@ export function CameraPage() {
           }
         }
         if (presentForYolo.length && yoloIdRef.current.ready) {
+          const allCalibrated: Array<{ zone: ZoneKey; rect: Rect }> = [];
+          for (const key of ZONE_ORDER) {
+            if (zmap[key]) allCalibrated.push({ zone: key, rect: zmap[key]! });
+          }
           yoloIdRef.current.tryInfer(
             frame,
             presentForYolo,
             sessionId,
             onYoloCard,
+            allCalibrated,
           );
         }
 

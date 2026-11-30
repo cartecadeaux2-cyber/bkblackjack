@@ -29,11 +29,16 @@ interface FrameObs {
   bbox: Rect | null;
 }
 
-/** One physical card tracked by bbox inside a zone */
+/**
+ * One physical card tracked by bbox inside a zone.
+ * id = cardInstanceId (P1_CARD_001…). ownerZone is locked forever.
+ */
 interface CardInstance {
   id: string;
+  ownerZone: ZoneKey;
   bbox: Rect;
   window: FrameObs[];
+  /** Locked forever once confirmed — never reclassified from a single frame */
   confirmedLabel: string | null;
   injected: boolean;
   missStreak: number;
@@ -54,10 +59,14 @@ export interface YoloIdentityConfig {
   minIoU: number;
   /** IoU to match a detection to an existing card instance */
   matchIoU: number;
+  /** Max center distance as fraction of mean box size for SAME CARD */
+  matchCenterFrac: number;
   mediumExtraHits: number;
   mediumConfMax: number;
-  /** Frames without a matching bbox before vision drops the instance */
+  /** Frames without a matching bbox before vision drops an unconfirmed instance */
   removeAfterMisses: number;
+  /** Confirmed/injected cards tolerate more misses before physical remove */
+  removeAfterMissesLocked: number;
 }
 
 const DEFAULTS: YoloIdentityConfig = {
@@ -67,22 +76,31 @@ const DEFAULTS: YoloIdentityConfig = {
   confirmHits: 3,
   windowSize: 7,
   minIoU: 0.25,
-  matchIoU: 0.28,
+  matchIoU: 0.22,
+  matchCenterFrac: 0.55,
   mediumExtraHits: 2,
   mediumConfMax: 0.55,
   removeAfterMisses: 5,
+  removeAfterMissesLocked: 12,
 };
 
 /**
  * Presence stays in ZonePresenceTracker.
  * Here: multi-card bbox instances → confirm → CARD_CONFIRMED → blackjack once.
- * Removing a physical card clears vision tracking only — never the game hand.
+ *
+ * Reliability rules (additive):
+ * - cardInstanceId + ownerZone locked after create
+ * - zone from bbox CENTER vs calibrations (never migrate confirmed cards)
+ * - spatial tracking absorbs small X/Y/size jitter
+ * - confirmed label never flips on a single bad frame
+ * - UNKNOWN / low conf never injects
  */
 export class YoloZoneIdentity {
   readonly model: YoloCardModel;
   private cfg: YoloIdentityConfig;
   private busy = false;
   private tracks = new Map<ZoneKey, ZoneTrack>();
+  private zoneRects = new Map<ZoneKey, Rect>();
   private lastInferMs = 0;
 
   constructor(cfg: Partial<YoloIdentityConfig> = {}) {
@@ -122,7 +140,9 @@ export class YoloZoneIdentity {
     if (!t || !t.instances.length) {
       return { phase: 'EMPTY', display: '…', codes: [] };
     }
-    const live = t.instances.filter((i) => i.missStreak < this.cfg.removeAfterMisses);
+    const live = t.instances.filter(
+      (i) => i.missStreak < this.missLimit(i),
+    );
     const codes = live
       .filter((i) => i.confirmedLabel)
       .map((i) => i.confirmedLabel!);
@@ -160,12 +180,22 @@ export class YoloZoneIdentity {
       view: ZoneIdentityView,
       confirmedNew: string | null,
     ) => void,
+    /** All calibrated zones — used for center→zone ownership (anti P1→P2 steal) */
+    allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
   ): void {
     if (this.busy || !this.model.ready || !presentZones.length) return;
     this.busy = true;
-    void this.run(frame, presentZones, sessionId, onUpdate).finally(() => {
-      this.busy = false;
-    });
+    void this.run(frame, presentZones, sessionId, onUpdate, allZones).finally(
+      () => {
+        this.busy = false;
+      },
+    );
+  }
+
+  private missLimit(inst: CardInstance): number {
+    return inst.injected || inst.confirmedLabel
+      ? this.cfg.removeAfterMissesLocked
+      : this.cfg.removeAfterMisses;
   }
 
   private trackOf(zone: ZoneKey): ZoneTrack {
@@ -177,6 +207,82 @@ export class YoloZoneIdentity {
     return t;
   }
 
+  private rememberRects(
+    presentZones: Array<{ zone: ZoneKey; rect: Rect }>,
+    allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
+  ): void {
+    for (const z of allZones ?? presentZones) {
+      this.zoneRects.set(z.zone, z.rect);
+    }
+    for (const z of presentZones) {
+      this.zoneRects.set(z.zone, z.rect);
+    }
+  }
+
+  /** Zone whose calibrated rect contains the bbox center — primary ownership. */
+  private zoneForCenter(box: Rect): ZoneKey | null {
+    const cx = box.x + box.w / 2;
+    const cy = box.y + box.h / 2;
+    for (const [zone, rect] of this.zoneRects) {
+      if (pointInRect(cx, cy, rect)) return zone;
+    }
+    return null;
+  }
+
+  /**
+   * A CONFIRMED card can never change owner zone.
+   * If a hit spatially matches a locked instance elsewhere → that owner claims it.
+   */
+  private findLockedClaim(
+    hit: YoloCardHit,
+    preferZone?: ZoneKey,
+  ): { zone: ZoneKey; inst: CardInstance } | null {
+    let best: { zone: ZoneKey; inst: CardInstance; score: number } | null =
+      null;
+    for (const [zone, t] of this.tracks) {
+      for (const inst of t.instances) {
+        if (!inst.confirmedLabel && !inst.injected) continue;
+        if (!this.isSameCard(inst.bbox, hit.bbox)) continue;
+        const score = matchScore(inst.bbox, hit.bbox);
+        if (!best || score > best.score) {
+          best = { zone, inst, score };
+        }
+      }
+    }
+    if (!best) return null;
+    // Prefer staying on preferZone if it already owns a locked match
+    if (preferZone && best.zone !== preferZone) {
+      const local = this.tracks.get(preferZone);
+      if (local) {
+        for (const inst of local.instances) {
+          if (!inst.confirmedLabel && !inst.injected) continue;
+          if (this.isSameCard(inst.bbox, hit.bbox)) {
+            return { zone: preferZone, inst };
+          }
+        }
+      }
+    }
+    return { zone: best.zone, inst: best.inst };
+  }
+
+  private isSameCard(a: Rect, b: Rect): boolean {
+    if (iou(a, b) >= this.cfg.matchIoU) return true;
+    const acx = a.x + a.w / 2;
+    const acy = a.y + a.h / 2;
+    const bcx = b.x + b.w / 2;
+    const bcy = b.y + b.h / 2;
+    const dist = Math.hypot(acx - bcx, acy - bcy);
+    const scale = Math.max(
+      24,
+      0.5 * ((a.w + a.h) / 2 + (b.w + b.h) / 2),
+    );
+    if (dist > scale * this.cfg.matchCenterFrac) return false;
+    const areaA = Math.max(1, a.w * a.h);
+    const areaB = Math.max(1, b.w * b.h);
+    const sizeRatio = Math.max(areaA, areaB) / Math.min(areaA, areaB);
+    return sizeRatio <= 2.8;
+  }
+
   private async run(
     frame: ImageData,
     presentZones: Array<{ zone: ZoneKey; rect: Rect }>,
@@ -186,50 +292,100 @@ export class YoloZoneIdentity {
       view: ZoneIdentityView,
       confirmedNew: string | null,
     ) => void,
+    allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
   ): Promise<void> {
+    this.rememberRects(presentZones, allZones);
+
     const hits = await this.model.detectZones(
       frame,
       presentZones.map((z) => ({ zone: z.zone as ZoneId, rect: z.rect })),
     );
     this.lastInferMs = this.model.getLastDebug()?.inferenceMs ?? 0;
 
+    // Re-home every hit by bbox CENTER → calibrated zone (crop tag is not trusted)
     const byZone = new Map<ZoneKey, YoloCardHit[]>();
     for (const h of hits) {
-      if (!h.zone) continue;
       if (h.confidence < this.cfg.voteConf) continue;
-      const z = h.zone as ZoneKey;
-      const list = byZone.get(z) ?? [];
-      list.push(h);
-      byZone.set(z, list);
+      if (!h.label) continue;
+
+      const centerZone = this.zoneForCenter(h.bbox);
+      if (!centerZone) continue;
+
+      // Crop said P2 but center is in P1 → keep P1 (never migrate)
+      const cropZone = (h.zone as ZoneKey | null) ?? centerZone;
+      const locked = this.findLockedClaim(h, centerZone);
+      if (locked) {
+        // Confirmed card stays in its owner zone — never reclassify to cropZone
+        if (locked.zone !== centerZone && locked.zone !== cropZone) {
+          // Hit is the locked card seen from a neighbor crop — ignore for other zones
+          const list = byZone.get(locked.zone) ?? [];
+          list.push({ ...h, zone: locked.zone as ZoneId });
+          byZone.set(locked.zone, list);
+          continue;
+        }
+        if (locked.zone !== centerZone) {
+          const list = byZone.get(locked.zone) ?? [];
+          list.push({ ...h, zone: locked.zone as ZoneId });
+          byZone.set(locked.zone, list);
+          continue;
+        }
+      }
+
+      // Strict: only the zone that contains the center may receive a new/unclaimed hit
+      const owner = locked?.zone ?? centerZone;
+      const list = byZone.get(owner) ?? [];
+      list.push({ ...h, zone: owner as ZoneId });
+      byZone.set(owner, list);
     }
 
-    for (const { zone, rect: zoneRect } of presentZones) {
-      const t = this.trackOf(zone);
-      const zh = (byZone.get(zone) ?? []).filter((h) =>
-        bboxMostlyInZone(h.bbox, zoneRect),
-      );
+    // Update tracks for present zones + any zone that received remapped hits
+    const zonesToProcess = new Set<ZoneKey>(presentZones.map((z) => z.zone));
+    for (const z of byZone.keys()) zonesToProcess.add(z);
 
-      // --- Match detections ↔ instances by IoU (multi-card) ---
+    for (const zone of zonesToProcess) {
+      const zoneRect = this.zoneRects.get(zone);
+      if (!zoneRect) continue;
+      const t = this.trackOf(zone);
+      const zh = (byZone.get(zone) ?? []).filter((h) => {
+        // Extra safety: center must sit in this zone OR hit is refreshing a locked local card
+        const cz = this.zoneForCenter(h.bbox);
+        if (cz === zone) return true;
+        return t.instances.some(
+          (inst) =>
+            (inst.confirmedLabel || inst.injected) &&
+            this.isSameCard(inst.bbox, h.bbox),
+        );
+      });
+
       const usedHits = new Set<number>();
       const matched = new Set<string>();
 
-      for (const inst of t.instances) {
+      // Match existing instances first (prefer locked / older)
+      const ordered = [...t.instances].sort((a, b) => {
+        const la = a.confirmedLabel || a.injected ? 1 : 0;
+        const lb = b.confirmedLabel || b.injected ? 1 : 0;
+        return lb - la;
+      });
+
+      for (const inst of ordered) {
         let bestIdx = -1;
-        let bestIoU = 0;
+        let bestScore = 0;
         for (let i = 0; i < zh.length; i++) {
           if (usedHits.has(i)) continue;
-          const v = iou(inst.bbox, zh[i].bbox);
-          if (v > bestIoU) {
-            bestIoU = v;
+          if (!this.isSameCard(inst.bbox, zh[i].bbox)) continue;
+          const s = matchScore(inst.bbox, zh[i].bbox);
+          if (s > bestScore) {
+            bestScore = s;
             bestIdx = i;
           }
         }
-        if (bestIdx >= 0 && bestIoU >= this.cfg.matchIoU) {
+        if (bestIdx >= 0) {
           usedHits.add(bestIdx);
           matched.add(inst.id);
           const h = zh[bestIdx];
           inst.bbox = { ...h.bbox };
           inst.missStreak = 0;
+          // Confirmed label is immutable — still record obs for debug, never overwrite
           this.pushObs(inst, {
             label: h.label,
             conf: h.confidence,
@@ -241,13 +397,34 @@ export class YoloZoneIdentity {
         }
       }
 
-      // New physical boxes → new card instances
+      // New physical boxes → new card instances (never if claimed elsewhere / locked match)
       for (let i = 0; i < zh.length; i++) {
         if (usedHits.has(i)) continue;
         const h = zh[i];
+
+        const foreign = this.findLockedClaim(h, zone);
+        if (foreign && foreign.zone !== zone) {
+          // Neighbor crop saw a card that already belongs elsewhere — drop
+          continue;
+        }
+
+        // Same zone: if spatially near any existing instance we missed, skip create
+        if (
+          t.instances.some(
+            (inst) =>
+              !matched.has(inst.id) && this.isSameCard(inst.bbox, h.bbox),
+          )
+        ) {
+          continue;
+        }
+
+        const centerZone = this.zoneForCenter(h.bbox);
+        if (centerZone && centerZone !== zone) continue;
+
         const id = `${zoneLabel(zone)}_CARD_${String(t.nextSeq++).padStart(3, '0')}`;
         const inst: CardInstance = {
           id,
+          ownerZone: zone,
           bbox: { ...h.bbox },
           window: [],
           confirmedLabel: null,
@@ -263,12 +440,12 @@ export class YoloZoneIdentity {
         matched.add(inst.id);
       }
 
-      // Drop vanished instances — also remove from blackjack so re-place can re-add
+      // Drop vanished — confirmed tolerate longer; then uninject so re-place works
       const vanished = t.instances.filter(
-        (i) => i.missStreak >= this.cfg.removeAfterMisses,
+        (i) => i.missStreak >= this.missLimit(i),
       );
       t.instances = t.instances.filter(
-        (i) => i.missStreak < this.cfg.removeAfterMisses,
+        (i) => i.missStreak < this.missLimit(i),
       );
       for (const inst of vanished) {
         if (inst.injected && inst.confirmedLabel) {
@@ -283,19 +460,29 @@ export class YoloZoneIdentity {
       }
 
       for (const inst of t.instances) {
+        // Never re-decide a confirmed card (anti 8♠→9♠ flicker)
         if (inst.confirmedLabel) continue;
         const decision = this.decideInstance(inst);
         if (decision.kind === 'confirm') {
           inst.confirmedLabel = decision.label;
           if (!inst.injected) {
             inst.injected = true;
-            this.inject(sessionId, zone, decision.label, decision.conf);
+            this.inject(
+              sessionId,
+              zone,
+              decision.label,
+              decision.conf,
+              inst.id,
+            );
             confirmedNew = decision.label;
           }
           t.phase = 'CONFIRMED';
           phaseChanged = true;
         } else if (decision.kind === 'unknown') {
-          if (t.phase !== 'UNKNOWN' && !t.instances.some((x) => x.confirmedLabel)) {
+          if (
+            t.phase !== 'UNKNOWN' &&
+            !t.instances.some((x) => x.confirmedLabel)
+          ) {
             t.phase = 'UNKNOWN';
             phaseChanged = true;
           }
@@ -410,9 +597,11 @@ export class YoloZoneIdentity {
     zone: ZoneKey,
     label: string,
     conf: number,
+    _cardInstanceId: string,
   ): void {
     const parsed = parseCode(label);
     if (!parsed) return;
+    // Engine still receives zone+card; instance id is tracking-local (additive)
     void submitCardIdentified(
       sessionId.toUpperCase(),
       zone,
@@ -450,25 +639,25 @@ function zoneLabel(z: ZoneKey): string {
   return 'P3';
 }
 
-/** Accept card if its center is in the zone, or enough of the box overlaps (edge cards). */
-function bboxMostlyInZone(box: Rect, zone: Rect): boolean {
-  const cx = box.x + box.w / 2;
-  const cy = box.y + box.h / 2;
-  if (
-    cx >= zone.x &&
-    cx <= zone.x + zone.w &&
-    cy >= zone.y &&
-    cy <= zone.y + zone.h
-  ) {
-    return true;
-  }
-  const x1 = Math.max(box.x, zone.x);
-  const y1 = Math.max(box.y, zone.y);
-  const x2 = Math.min(box.x + box.w, zone.x + zone.w);
-  const y2 = Math.min(box.y + box.h, zone.y + zone.h);
-  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
-  const area = Math.max(1, box.w * box.h);
-  return inter / area >= 0.28;
+function pointInRect(x: number, y: number, zone: Rect): boolean {
+  return (
+    x >= zone.x &&
+    x <= zone.x + zone.w &&
+    y >= zone.y &&
+    y <= zone.y + zone.h
+  );
+}
+
+function matchScore(a: Rect, b: Rect): number {
+  const i = iou(a, b);
+  const acx = a.x + a.w / 2;
+  const acy = a.y + a.h / 2;
+  const bcx = b.x + b.w / 2;
+  const bcy = b.y + b.h / 2;
+  const dist = Math.hypot(acx - bcx, acy - bcy);
+  const scale = Math.max(24, 0.5 * ((a.w + a.h) / 2 + (b.w + b.h) / 2));
+  const center = Math.max(0, 1 - dist / (scale * 1.2));
+  return i * 0.65 + center * 0.35;
 }
 
 function iou(a: Rect, b: Rect): number {
