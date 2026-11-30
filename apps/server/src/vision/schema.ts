@@ -10,14 +10,20 @@ import {
 
 const RANKS: Rank[] = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
 
-/** Tiny prompt — keep tokens low for Flash latency. */
-export const VISION_PROMPT = `Identify the physical playing cards visible in this image.
+/**
+ * Prompt for a TIGHT card-face crop (not full table).
+ * Image is already cropped to one card — read corner index only.
+ */
+export const VISION_PROMPT = `This image is a CLOSE-UP of ONE standard playing card face (already cropped).
+Read the rank and suit from the card INDEX in a corner (letter/number + suit symbol).
 Return JSON only.
-Allowed ranks: A,2,3,4,5,6,7,8,9,10,J,Q,K
-Allowed suits: S,H,D,C
-If no card is clearly visible: {"cards":[],"status":"empty","confidence":0.9}
-If unreadable: {"cards":[],"status":"unclear","confidence":0.2}
-Never guess. Example: {"cards":[{"rank":"A","suit":"H","confidence":0.97}],"status":"cards","confidence":0.97}`;
+Ranks: A,2,3,4,5,6,7,8,9,10,J,Q,K
+Suits: S=spades, H=hearts, D=diamonds, C=clubs
+French index letters map: V→J, D→Q, R→K (still output J/Q/K).
+If the face is readable: {"cards":[{"rank":"Q","suit":"C","confidence":0.95}],"status":"cards","confidence":0.95}
+If blurry/unreadable: {"cards":[],"status":"unclear","confidence":0.2}
+Do NOT return status empty when a card face fills most of the image.
+Never invent. One card max.`;
 
 export function buildUserPrompt(_zone: VisionZoneKey): string {
   return VISION_PROMPT;
@@ -125,7 +131,7 @@ function parseOneCard(c: unknown): VisionCard | null {
       return fromCode;
     }
   }
-  const rankRaw = String(o.rank || '').toUpperCase();
+  const rankRaw = normalizeRankToken(String(o.rank || ''));
   const suitRaw = String(o.suit || '').toUpperCase();
   const rank = RANKS.includes(rankRaw as Rank) ? (rankRaw as Rank) : null;
   const suit = letterToSuit(suitRaw) ?? null;
@@ -140,12 +146,30 @@ function parseOneCard(c: unknown): VisionCard | null {
 }
 
 function parseCode(code: string): VisionCard | null {
-  const m = code.trim().toUpperCase().match(/^(10|[A2-9JQK])([SHDC])$/);
+  const cleaned = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  // Accept French face letters in codes: DC → QC, VC → JC, RC → KC
+  const fr = cleaned
+    .replace(/^V([SHDC])$/, 'J$1')
+    .replace(/^D([SHDC])$/, 'Q$1')
+    .replace(/^R([SHDC])$/, 'K$1');
+  const m = fr.match(/^(10|[A2-9JQK])([SHDC])$/);
   if (!m) return null;
   const rank = m[1] as Rank;
   const suit = letterToSuit(m[2]);
   if (!suit || !RANKS.includes(rank)) return null;
   return { rank, suit, code: `${rank}${m[2]}`, confidence: 0.75 };
+}
+
+/** Map French / verbose rank tokens → A..K */
+function normalizeRankToken(raw: string): string {
+  const t = raw.trim().toUpperCase();
+  if (RANKS.includes(t as Rank)) return t;
+  if (t === 'V' || t === 'VALET' || t === 'JACK') return 'J';
+  if (t === 'D' || t === 'DAME' || t === 'QUEEN') return 'Q';
+  if (t === 'R' || t === 'ROI' || t === 'KING') return 'K';
+  if (t === 'AS' || t === 'ACE') return 'A';
+  if (t === '10' || t === 'T') return '10';
+  return t;
 }
 
 function clamp01(n: number): number {

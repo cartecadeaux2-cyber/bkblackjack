@@ -125,13 +125,25 @@ export class FallbackCardRecognizer implements CardRecognizer {
   }
 }
 
+export interface CardCropResult {
+  image: ImageData;
+  width: number;
+  height: number;
+  /** true when a tight card blob was found inside the zone */
+  tight: boolean;
+  /** card bbox fraction of zone (0..1) */
+  coverFrac: number;
+}
+
 /** Soft contrast stretch + mild upscale for index readability */
 export function enhanceCardImage(img: ImageData): ImageData {
-  const targetH = Math.max(img.height, 280);
-  const scale = targetH / img.height;
-  const tw = Math.max(80, Math.round(img.width * scale));
-  const th = Math.max(120, Math.round(img.height * scale));
-  const scaled = resizeRgba(img, tw, th);
+  // Target readable index: ~320–448 on long side, keep aspect
+  const long = Math.max(img.width, img.height);
+  const targetLong = Math.max(long, 360);
+  const scale = Math.min(2.5, targetLong / Math.max(1, long));
+  const tw = Math.max(96, Math.round(img.width * scale));
+  const th = Math.max(140, Math.round(img.height * scale));
+  const scaled = resizeRgbaBilinear(img, tw, th);
 
   // Percentile stretch on luma
   const lumas: number[] = [];
@@ -156,13 +168,18 @@ export function enhanceCardImage(img: ImageData): ImageData {
 }
 
 /**
- * From a zone ROI ImageData: find the brightest card-like blob and
- * return a rectified portrait crop. Falls back to inset full ROI.
+ * From a zone ROI ImageData: find the card-like blob (CARD ROI)
+ * and return a rectified portrait crop. Falls back to inset zone ROI.
  */
 export function extractRectifiedCard(zoneImg: ImageData): ImageData {
+  return extractCardCrop(zoneImg).image;
+}
+
+/** Full card-crop with metadata for logs / Gemini HQ encode. */
+export function extractCardCrop(zoneImg: ImageData): CardCropResult {
   const inset = Math.max(
     4,
-    Math.round(Math.min(zoneImg.width, zoneImg.height) * 0.08),
+    Math.round(Math.min(zoneImg.width, zoneImg.height) * 0.06),
   );
   const work = crop(zoneImg, {
     x: inset,
@@ -173,10 +190,31 @@ export function extractRectifiedCard(zoneImg: ImageData): ImageData {
 
   const blob = findCardBlobQuad(work);
   if (blob && blob.length === 4) {
-    const warped = warpQuadToRect(work, blob, 200, 280);
-    return enhanceCardImage(warped);
+    const bw = Math.abs(blob[1].x - blob[0].x);
+    const bh = Math.abs(blob[2].y - blob[1].y);
+    const coverFrac = (bw * bh) / Math.max(1, work.width * work.height);
+    // Portrait warp at HQ — keep playing-card aspect ~5:7
+    const outW = 320;
+    const outH = 448;
+    const warped = warpQuadToRect(work, blob, outW, outH);
+    const image = enhanceCardImage(warped);
+    return {
+      image,
+      width: image.width,
+      height: image.height,
+      tight: true,
+      coverFrac,
+    };
   }
-  return enhanceCardImage(work);
+
+  const image = enhanceCardImage(work);
+  return {
+    image,
+    width: image.width,
+    height: image.height,
+    tight: false,
+    coverFrac: 1,
+  };
 }
 
 /** Grab ImageData for a rect from a canvas */
@@ -194,7 +232,7 @@ export function canvasRectToImageData(
 
 function findCardBlobQuad(img: ImageData): Point2D[] | null {
   const { width: w, height: h, data } = img;
-  // Felt is usually green/dark; card face is bright — threshold relative to mean
+  // Felt is usually green/dark; card face is bright — try several thresholds
   let mean = 0;
   let n = 0;
   for (let i = 0; i < data.length; i += 16) {
@@ -202,38 +240,78 @@ function findCardBlobQuad(img: ImageData): Point2D[] | null {
     n++;
   }
   mean /= n || 1;
-  const thr = Math.min(200, mean + 35);
 
-  let minX = w;
-  let minY = h;
-  let maxX = 0;
-  let maxY = 0;
-  let count = 0;
-  const step = Math.max(1, Math.floor(Math.min(w, h) / 64));
-  for (let y = 0; y < h; y += step) {
-    for (let x = 0; x < w; x += step) {
-      const i = (y * w + x) * 4;
-      const L = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      if (L < thr) continue;
-      count++;
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
+  const candidates = [
+    Math.min(205, mean + 28),
+    Math.min(210, mean + 40),
+    Math.min(190, mean + 18),
+    145,
+  ];
+
+  let best: {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    score: number;
+  } | null = null;
+
+  const step = Math.max(1, Math.floor(Math.min(w, h) / 80));
+
+  for (const thr of candidates) {
+    let minX = w;
+    let minY = h;
+    let maxX = 0;
+    let maxY = 0;
+    let count = 0;
+    for (let y = 0; y < h; y += step) {
+      for (let x = 0; x < w; x += step) {
+        const i = (y * w + x) * 4;
+        const L = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        // Prefer bright non-green (felt rejection)
+        const g = data[i + 1];
+        const r = data[i];
+        const b = data[i + 2];
+        const greenish = g > r + 18 && g > b + 10;
+        if (L < thr || greenish) continue;
+        count++;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+
+    const cells = (w / step) * (h / step);
+    const frac = count / cells;
+    if (frac < 0.06 || frac > 0.82 || maxX <= minX || maxY <= minY) continue;
+
+    const bw = maxX - minX;
+    const bh = maxY - minY;
+    const aspect = bw / Math.max(1, bh);
+    if (aspect < 0.35 || aspect > 2.8) continue;
+    const bboxFrac = (bw * bh) / (w * h);
+    if (bboxFrac < 0.08 || bboxFrac > 0.95) continue;
+
+    // Prefer card-like aspect (~0.65–0.75 portrait or inverse) + moderate cover
+    const aspectScore =
+      Math.min(aspect, 1 / aspect) > 0.55 && Math.min(aspect, 1 / aspect) < 0.85
+        ? 1.2
+        : 0.85;
+    const coverScore = bboxFrac > 0.12 && bboxFrac < 0.7 ? 1.15 : 0.9;
+    const score = frac * aspectScore * coverScore;
+
+    if (!best || score > best.score) {
+      best = { minX, minY, maxX, maxY, score };
     }
   }
 
-  const frac = count / ((w / step) * (h / step));
-  if (frac < 0.08 || frac > 0.85 || maxX <= minX || maxY <= minY) return null;
+  if (!best) return null;
 
+  let { minX, minY, maxX, maxY } = best;
   const bw = maxX - minX;
   const bh = maxY - minY;
-  const aspect = bw / Math.max(1, bh);
-  if (aspect < 0.35 || aspect > 2.8) return null;
-  if ((bw * bh) / (w * h) < 0.1) return null;
-
-  // Pad slightly inside bbox
-  const pad = Math.round(Math.min(bw, bh) * 0.04);
+  const pad = Math.round(Math.min(bw, bh) * 0.05);
   minX = Math.max(0, minX - pad);
   minY = Math.max(0, minY - pad);
   maxX = Math.min(w - 1, maxX + pad);
@@ -260,16 +338,34 @@ function makeImageData(w: number, h: number): ImageData {
 }
 
 function resizeRgba(img: ImageData, tw: number, th: number): ImageData {
+  return resizeRgbaBilinear(img, tw, th);
+}
+
+/** Bilinear resize — sharper than nearest for Gemini / local index. */
+function resizeRgbaBilinear(img: ImageData, tw: number, th: number): ImageData {
   const out = makeImageData(tw, th);
+  const xRatio = (img.width - 1) / Math.max(1, tw - 1);
+  const yRatio = (img.height - 1) / Math.max(1, th - 1);
   for (let y = 0; y < th; y++) {
+    const sy = y * yRatio;
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(img.height - 1, y0 + 1);
+    const fy = sy - y0;
     for (let x = 0; x < tw; x++) {
-      const sx = Math.min(img.width - 1, Math.floor((x / tw) * img.width));
-      const sy = Math.min(img.height - 1, Math.floor((y / th) * img.height));
-      const si = (sy * img.width + sx) * 4;
+      const sx = x * xRatio;
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(img.width - 1, x0 + 1);
+      const fx = sx - x0;
       const di = (y * tw + x) * 4;
-      out.data[di] = img.data[si];
-      out.data[di + 1] = img.data[si + 1];
-      out.data[di + 2] = img.data[si + 2];
+      for (let c = 0; c < 3; c++) {
+        const v00 = img.data[(y0 * img.width + x0) * 4 + c];
+        const v10 = img.data[(y0 * img.width + x1) * 4 + c];
+        const v01 = img.data[(y1 * img.width + x0) * 4 + c];
+        const v11 = img.data[(y1 * img.width + x1) * 4 + c];
+        const v0 = v00 * (1 - fx) + v10 * fx;
+        const v1 = v01 * (1 - fx) + v11 * fx;
+        out.data[di + c] = Math.round(v0 * (1 - fy) + v1 * fy);
+      }
       out.data[di + 3] = 255;
     }
   }
@@ -444,13 +540,47 @@ export function imageSharpness(img: ImageData): number {
 
 /** Encode ImageData to JPEG base64 for optional Gemini card-crop fallback. */
 export function imageDataToJpegBase64(img: ImageData, quality = 0.92): string | null {
+  return imageDataToHqJpegBase64(img, quality, 0);
+}
+
+/**
+ * HQ JPEG for Gemini: optional upscale of short crops, high-quality smoothing.
+ * Always encodes the CARD crop only — never the full camera frame.
+ */
+export function imageDataToHqJpegBase64(
+  img: ImageData,
+  quality = 0.95,
+  minLongSide = 480,
+): string | null {
   if (typeof document === 'undefined') return null;
+  const long = Math.max(img.width, img.height);
+  const scale =
+    minLongSide > 0 && long < minLongSide ? minLongSide / long : 1;
+  const tw = Math.max(64, Math.round(img.width * scale));
+  const th = Math.max(64, Math.round(img.height * scale));
+
   const c = document.createElement('canvas');
-  c.width = img.width;
-  c.height = img.height;
+  c.width = tw;
+  c.height = th;
   const ctx = c.getContext('2d');
   if (!ctx) return null;
-  ctx.putImageData(img, 0, 0);
+
+  if (scale === 1 && tw === img.width && th === img.height) {
+    ctx.putImageData(img, 0, 0);
+  } else {
+    const src = document.createElement('canvas');
+    src.width = img.width;
+    src.height = img.height;
+    const sctx = src.getContext('2d');
+    if (!sctx) return null;
+    sctx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.filter = 'contrast(1.1) saturate(1.08)';
+    ctx.drawImage(src, 0, 0, tw, th);
+    ctx.filter = 'none';
+  }
+
   const dataUrl = c.toDataURL('image/jpeg', quality);
   return dataUrl.replace(/^data:image\/jpeg;base64,/, '');
 }

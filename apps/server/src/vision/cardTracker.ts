@@ -107,6 +107,12 @@ export class CardTracker {
       return [];
     }
 
+    // Gemini/identity must NEVER clear a zone — only local clearZone (physical removal)
+    if (result.status === 'empty' || result.cards.length === 0) {
+      this.pending.delete(result.zone);
+      return [];
+    }
+
     const signature = zoneSignature(result.status, result.cards);
     const prevPend = this.pending.get(result.zone);
     if (prevPend && prevPend.signature === signature) {

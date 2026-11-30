@@ -93,6 +93,31 @@ describe('CardTracker temporal confirm', () => {
     ).toEqual([]);
   });
 
+  it('ignores Gemini empty — never clears committed cards', () => {
+    const t = new CardTracker('ABC', { confirmHits: 1, minConfidence: 0.5 });
+    t.ingest({
+      zone: 'PLAYER_1',
+      status: 'cards',
+      cards: [card('QC')],
+      confidence: 0.95,
+      provider: 't',
+      model: 't',
+      latencyMs: 1,
+    });
+    expect(
+      t.ingest({
+        zone: 'PLAYER_1',
+        status: 'empty',
+        cards: [],
+        confidence: 0.9,
+        provider: 't',
+        model: 't',
+        latencyMs: 1,
+      }),
+    ).toEqual([]);
+    expect(t.getState().zones.PLAYER_1.cards.map((c) => c.code)).toEqual(['QC']);
+  });
+
   it('clearZone emits CARD_REMOVED without new ingest', () => {
     const t = new CardTracker('ABC', { confirmHits: 1, minConfidence: 0.5 });
     t.ingest({

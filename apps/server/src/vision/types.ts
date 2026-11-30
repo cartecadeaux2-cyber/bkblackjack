@@ -92,11 +92,14 @@ export function suitToLetter(s: Suit): 'S' | 'H' | 'D' | 'C' {
 }
 
 export function letterToSuit(l: string): Suit | null {
-  const u = l.toUpperCase();
-  if (u === 'S') return 'SPADES';
-  if (u === 'H') return 'HEARTS';
-  if (u === 'D') return 'DIAMONDS';
-  if (u === 'C') return 'CLUBS';
+  const u = l.toUpperCase().trim();
+  if (u === 'S' || u === 'SPADES' || u === 'SPADE' || u === 'PIQUE') return 'SPADES';
+  if (u === 'H' || u === 'HEARTS' || u === 'HEART' || u === 'COEUR' || u === 'CŒUR')
+    return 'HEARTS';
+  if (u === 'D' || u === 'DIAMONDS' || u === 'DIAMOND' || u === 'CARREAU')
+    return 'DIAMONDS';
+  if (u === 'C' || u === 'CLUBS' || u === 'CLUB' || u === 'TREFLE' || u === 'TRÈFLE')
+    return 'CLUBS';
   return null;
 }
 

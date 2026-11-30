@@ -29,6 +29,21 @@ describe('vision schema', () => {
     expect(r.status).toBe('empty');
   });
 
+  it('maps French Dame D + clubs → QC', () => {
+    const r = parseVisionJson(
+      JSON.stringify({
+        status: 'cards',
+        cards: [{ rank: 'D', suit: 'C', confidence: 0.93 }],
+        confidence: 0.93,
+      }),
+      'PLAYER_1',
+      't',
+      't',
+    );
+    expect(r.cards[0].code).toBe('QC');
+    expect(r.cards[0].rank).toBe('Q');
+  });
+
   it('rejects invented junk into unclear/empty', () => {
     const r = parseVisionJson(
       '{"status":"cards","cards":[{"rank":"Z","suit":"X"}],"confidence":0.9}',
