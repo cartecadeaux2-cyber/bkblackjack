@@ -385,6 +385,54 @@ a {
   cursor: crosshair;
 }
 
+.diag-panel {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0.35rem 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(232, 240, 234, 0.12);
+  font-size: 0.8rem;
+}
+
+.diag-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: var(--muted);
+}
+
+.diag-row strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.diag-row strong.ok {
+  color: var(--ok);
+}
+
+.diag-row strong.bad {
+  color: #c45c5c;
+}
+
+.diag-log {
+  max-height: 9rem;
+  overflow: auto;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  background: #0a0f0c;
+  border: 1px solid rgba(232, 240, 234, 0.1);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.68rem;
+  line-height: 1.35;
+  color: #9db8a8;
+}
+
+.diag-log-empty {
+  color: var(--muted);
+}
+
 .metrics {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

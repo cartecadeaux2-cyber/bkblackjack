@@ -190,7 +190,8 @@ export class VisionPipeline {
     }
     if (this.calibration) {
       for (const d of cardDets) {
-        d.zone = zoneForRect(d.bbox, this.calibration) ?? d.zone;
+        // Keep YOLO-assigned zone; otherwise map bbox → zone
+        d.zone = d.zone ?? zoneForRect(d.bbox, this.calibration);
       }
     }
 

@@ -1,4 +1,4 @@
-import type { Rank, Suit } from '@bk/shared';
+import type { Rank, Suit, ZoneId } from '@bk/shared';
 import type { DetectionCandidate, Rect } from '@bk/vision';
 
 const CLASS_NAMES = [
@@ -32,25 +32,48 @@ export interface YoloCardHit {
   suit: Suit;
   label: string;
   confidence: number;
+  zone: ZoneId | null;
   candidate: DetectionCandidate;
+}
+
+export interface YoloDetectDebug {
+  model: string;
+  inputSize: number;
+  frameMeanLuma: number;
+  frameOk: boolean;
+  rois: number;
+  inferenceMs: number;
+  rawMaxScore: number;
+  hitsBeforeNms: number;
+  hits: number;
+  confThr: number;
+  error?: string;
+  perRoi: Array<{
+    zone: string;
+    meanLuma: number;
+    maxScore: number;
+    hits: number;
+  }>;
 }
 
 type OrtModule = typeof import('onnxruntime-web');
 
 /**
- * YOLOv8n playing-cards detector (onnxruntime-web, 320²).
- * Runtime WASM loaded from CDN; model from /models/playing-cards.onnx.
+ * YOLOv8n playing-cards (index corners). Must run on ZONE CROPS — full-table
+ * frames shrink cards too small for this model (verified: crop works, full fails).
  */
 export class YoloCardModel {
   private ort: OrtModule | null = null;
   private session: import('onnxruntime-web').InferenceSession | null = null;
   private loading: Promise<void> | null = null;
   private readonly inputSize = 320;
-  private readonly confThr: number;
+  private confThr: number;
   private readonly iouThr: number;
+  private lastDebug: YoloDetectDebug | null = null;
+  readonly modelPath = '/models/playing-cards.onnx';
 
   constructor(opts?: { confThr?: number; iouThr?: number }) {
-    this.confThr = opts?.confThr ?? 0.25;
+    this.confThr = opts?.confThr ?? 0.12;
     this.iouThr = opts?.iouThr ?? 0.45;
   }
 
@@ -58,7 +81,15 @@ export class YoloCardModel {
     return !!this.session;
   }
 
-  async load(modelUrl = '/models/playing-cards.onnx'): Promise<void> {
+  getLastDebug(): YoloDetectDebug | null {
+    return this.lastDebug;
+  }
+
+  setConfThr(v: number): void {
+    this.confThr = v;
+  }
+
+  async load(modelUrl = this.modelPath): Promise<void> {
     if (this.session) return;
     if (this.loading) return this.loading;
     this.loading = (async () => {
@@ -79,35 +110,137 @@ export class YoloCardModel {
     }
   }
 
-  async detect(frame: ImageData): Promise<YoloCardHit[]> {
-    if (!this.session || !this.ort) return [];
-
-    const { tensor, scale, padX, padY } = letterboxToTensor(
-      this.ort,
-      frame,
-      this.inputSize,
-    );
-    const inputName = this.session.inputNames[0];
-    const feeds: Record<string, import('onnxruntime-web').Tensor> = {
-      [inputName]: tensor,
+  /**
+   * Run YOLO on each zone ROI (letterboxed to 320), map boxes back to frame.
+   */
+  async detectZones(
+    frame: ImageData,
+    zones: Array<{ zone: ZoneId; rect: Rect }>,
+  ): Promise<YoloCardHit[]> {
+    const t0 = performance.now();
+    const frameMean = meanLuma(frame, {
+      x: 0,
+      y: 0,
+      w: frame.width,
+      h: frame.height,
+    });
+    const debug: YoloDetectDebug = {
+      model: this.modelPath,
+      inputSize: this.inputSize,
+      frameMeanLuma: frameMean,
+      frameOk: frameMean > 4,
+      rois: zones.length,
+      inferenceMs: 0,
+      rawMaxScore: 0,
+      hitsBeforeNms: 0,
+      hits: 0,
+      confThr: this.confThr,
+      perRoi: [],
     };
-    const out = await this.session.run(feeds);
-    const outName = this.session.outputNames[0];
-    const data = out[outName].data as Float32Array;
-    const dims = out[outName].dims;
 
-    const hits = parseYoloV8(
-      data,
-      dims,
-      this.confThr,
-      frame.width,
-      frame.height,
-      scale,
-      padX,
-      padY,
-    );
-    return nmsHits(hits, this.iouThr);
+    if (!this.session || !this.ort) {
+      debug.error = 'session not ready';
+      this.lastDebug = debug;
+      return [];
+    }
+    if (!debug.frameOk) {
+      debug.error = 'FRAME NOIR';
+      this.lastDebug = debug;
+      return [];
+    }
+
+    const all: YoloCardHit[] = [];
+    try {
+      for (const { zone, rect } of zones) {
+        const roi = clampRect(rect, frame.width, frame.height);
+        if (roi.w < 16 || roi.h < 16) continue;
+        const crop = cropImageData(frame, roi);
+        const roiMean = meanLuma(crop, {
+          x: 0,
+          y: 0,
+          w: crop.width,
+          h: crop.height,
+        });
+        const { tensor, scale, padX, padY } = letterboxToTensor(
+          this.ort,
+          crop,
+          this.inputSize,
+        );
+        const inputName = this.session.inputNames[0];
+        const out = await this.session.run({ [inputName]: tensor });
+        const outName = this.session.outputNames[0];
+        const data = out[outName].data as Float32Array;
+        const dims = out[outName].dims;
+        const { hits, maxScore, rawCount } = parseYoloV8(
+          data,
+          dims,
+          this.confThr,
+          crop.width,
+          crop.height,
+          scale,
+          padX,
+          padY,
+          zone,
+          roi,
+        );
+        debug.rawMaxScore = Math.max(debug.rawMaxScore, maxScore);
+        debug.hitsBeforeNms += rawCount;
+        debug.perRoi.push({
+          zone,
+          meanLuma: Math.round(roiMean * 10) / 10,
+          maxScore: Math.round(maxScore * 1000) / 1000,
+          hits: hits.length,
+        });
+        all.push(...hits);
+      }
+    } catch (e) {
+      debug.error = e instanceof Error ? e.message : String(e);
+      this.lastDebug = debug;
+      return [];
+    }
+
+    const kept = nmsHits(all, this.iouThr);
+    debug.hits = kept.length;
+    debug.inferenceMs = Math.round(performance.now() - t0);
+    this.lastDebug = debug;
+    return kept;
   }
+}
+
+function meanLuma(frame: ImageData, roi: Rect): number {
+  const x0 = Math.max(0, Math.floor(roi.x));
+  const y0 = Math.max(0, Math.floor(roi.y));
+  const x1 = Math.min(frame.width, Math.ceil(roi.x + roi.w));
+  const y1 = Math.min(frame.height, Math.ceil(roi.y + roi.h));
+  let sum = 0;
+  let n = 0;
+  const step = Math.max(1, Math.floor(Math.max(x1 - x0, y1 - y0) / 32));
+  for (let y = y0; y < y1; y += step) {
+    for (let x = x0; x < x1; x += step) {
+      const i = (y * frame.width + x) * 4;
+      sum += 0.299 * frame.data[i] + 0.587 * frame.data[i + 1] + 0.114 * frame.data[i + 2];
+      n++;
+    }
+  }
+  return n ? sum / n : 0;
+}
+
+function clampRect(r: Rect, w: number, h: number): Rect {
+  const x = Math.max(0, Math.floor(r.x));
+  const y = Math.max(0, Math.floor(r.y));
+  const x2 = Math.min(w, Math.ceil(r.x + r.w));
+  const y2 = Math.min(h, Math.ceil(r.y + r.h));
+  return { x, y, w: Math.max(0, x2 - x), h: Math.max(0, y2 - y) };
+}
+
+function cropImageData(frame: ImageData, roi: Rect): ImageData {
+  const data = new Uint8ClampedArray(roi.w * roi.h * 4);
+  for (let y = 0; y < roi.h; y++) {
+    const src = ((roi.y + y) * frame.width + roi.x) * 4;
+    const dst = y * roi.w * 4;
+    data.set(frame.data.subarray(src, src + roi.w * 4), dst);
+  }
+  return new ImageData(data, roi.w, roi.h);
 }
 
 function parseLabel(label: string): { rank: Rank; suit: Suit } | null {
@@ -142,7 +275,7 @@ function letterboxToTensor(
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#114';
+  ctx.fillStyle = 'rgb(114,114,114)';
   ctx.fillRect(0, 0, size, size);
 
   const src = document.createElement('canvas');
@@ -157,6 +290,7 @@ function letterboxToTensor(
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const p = (y * size + x) * 4;
+      // RGB 0..1 — matches Ultralytics training (NOT BGR)
       float[i] = img.data[p] / 255;
       float[size * size + i] = img.data[p + 1] / 255;
       float[2 * size * size + i] = img.data[p + 2] / 255;
@@ -175,12 +309,14 @@ function parseYoloV8(
   data: Float32Array,
   dims: readonly number[],
   confThr: number,
-  origW: number,
-  origH: number,
+  cropW: number,
+  cropH: number,
   scale: number,
   padX: number,
   padY: number,
-): YoloCardHit[] {
+  zone: ZoneId,
+  roiOrigin: Rect,
+): { hits: YoloCardHit[]; maxScore: number; rawCount: number } {
   let numPred = 0;
   let channels = 0;
   let planar = true;
@@ -195,11 +331,13 @@ function parseYoloV8(
       planar = false;
     }
   } else {
-    return [];
+    return { hits: [], maxScore: 0, rawCount: 0 };
   }
 
   const nc = channels - 4;
   const hits: YoloCardHit[] = [];
+  let maxScore = 0;
+  let rawCount = 0;
 
   for (let i = 0; i < numPred; i++) {
     let cx: number;
@@ -236,29 +374,34 @@ function parseYoloV8(
       }
     }
 
+    maxScore = Math.max(maxScore, bestScore);
     if (bestScore < confThr) continue;
+    rawCount++;
     const label = CLASS_NAMES[bestCls];
     if (!label) continue;
     const parsed = parseLabel(label);
     if (!parsed) continue;
 
-    const x1 = (cx - w / 2 - padX) / scale;
-    const y1 = (cy - h / 2 - padY) / scale;
-    const x2 = (cx + w / 2 - padX) / scale;
-    const y2 = (cy + h / 2 - padY) / scale;
+    // Undo letterbox → crop space → frame space
+    const x1 = (cx - w / 2 - padX) / scale + roiOrigin.x;
+    const y1 = (cy - h / 2 - padY) / scale + roiOrigin.y;
+    const x2 = (cx + w / 2 - padX) / scale + roiOrigin.x;
+    const y2 = (cy + h / 2 - padY) / scale + roiOrigin.y;
 
+    // Model detects INDEX corners — expand slightly so zone overlay is visible
+    const pad = 8;
     const bbox: Rect = {
-      x: Math.max(0, Math.min(origW - 1, x1)),
-      y: Math.max(0, Math.min(origH - 1, y1)),
-      w: Math.max(4, Math.min(origW, x2) - Math.max(0, x1)),
-      h: Math.max(4, Math.min(origH, y2) - Math.max(0, y1)),
+      x: x1 - pad,
+      y: y1 - pad,
+      w: Math.max(12, x2 - x1) + pad * 2,
+      h: Math.max(12, y2 - y1) + pad * 2,
     };
 
     const candidate: DetectionCandidate = {
-      id: `yolo_${Math.round(bbox.x)}_${Math.round(bbox.y)}`,
+      id: `yolo_${zone}_${Math.round(bbox.x)}_${Math.round(bbox.y)}`,
       bbox,
       centroid: { x: bbox.x + bbox.w / 2, y: bbox.y + bbox.h / 2 },
-      zone: null,
+      zone,
       area: bbox.w * bbox.h,
       aspectRatio: bbox.h / (bbox.w || 1),
       corners: [
@@ -275,11 +418,16 @@ function parseYoloV8(
       suit: parsed.suit,
       label,
       confidence: bestScore,
+      zone,
       candidate,
     });
   }
 
-  return hits;
+  // Silence unused crop dims (kept for API clarity)
+  void cropW;
+  void cropH;
+
+  return { hits, maxScore, rawCount };
 }
 
 function nmsHits(hits: YoloCardHit[], iouThr: number): YoloCardHit[] {

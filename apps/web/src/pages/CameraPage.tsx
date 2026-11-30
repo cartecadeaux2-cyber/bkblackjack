@@ -28,6 +28,32 @@ const ZONE_COLOR: Record<ZoneKey, string> = {
   PLAYER_3: '#c45c5c',
 };
 
+interface DiagState {
+  camera: 'ON' | 'OFF';
+  frame: 'OK' | 'NOIR' | '—';
+  frameMean: number;
+  yolo: 'ON' | 'LOADING' | 'ERROR' | 'OFF';
+  yoloError: string;
+  detections: number;
+  yoloHits: number;
+  rawMaxScore: number;
+  inferenceMs: number;
+  lastLog: string[];
+}
+
+const EMPTY_DIAG: DiagState = {
+  camera: 'OFF',
+  frame: '—',
+  frameMean: 0,
+  yolo: 'LOADING',
+  yoloError: '',
+  detections: 0,
+  yoloHits: 0,
+  rawMaxScore: 0,
+  inferenceMs: 0,
+  lastLog: [],
+};
+
 export function CameraPage() {
   const { sessionId = '' } = useParams();
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -38,6 +64,7 @@ export function CameraPage() {
   const yoloHitsRef = useRef<YoloCardHit[]>([]);
   const yoloBusyRef = useRef(false);
   const frameCountRef = useRef(0);
+  const logRef = useRef<string[]>([]);
   const rafRef = useRef<number>(0);
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const lastTapAt = useRef(0);
@@ -47,6 +74,7 @@ export function CameraPage() {
   const [metrics, setMetrics] = useState({ fps: 0, latencyMs: 0, detections: 0, tracks: 0 });
   const [locked, setLocked] = useState(false);
   const [diag, setDiag] = useState('Démarre la caméra, puis définis les zones');
+  const [pipeDiag, setPipeDiag] = useState<DiagState>(EMPTY_DIAG);
   const [stepIndex, setStepIndex] = useState(0);
   const [tapPhase, setTapPhase] = useState<'TL' | 'BR'>('TL');
   const [firstTap, setFirstTap] = useState<Point2D | null>(null);
@@ -61,8 +89,15 @@ export function CameraPage() {
   const currentZone = ZONE_ORDER[stepIndex] as ZoneKey | undefined;
   const allZonesReady = ZONE_ORDER.every((z) => zones[z]);
 
+  const pushLog = useCallback((line: string) => {
+    const stamp = new Date().toISOString().slice(11, 19);
+    const entry = `${stamp} ${line}`;
+    logRef.current = [entry, ...logRef.current].slice(0, 12);
+    console.log('[BK-CV]', line);
+  }, []);
+
   const stepHelp = useMemo(() => {
-    if (locked) return 'Détection active (diff vs table vide)';
+    if (locked) return 'Détection YOLO active (crop par zone)';
     if (!currentZone) {
       return 'Zones prêtes — enlève les cartes, puis VERROUILLER';
     }
@@ -76,19 +111,26 @@ export function CameraPage() {
   useEffect(() => {
     pipelineRef.current = new VisionPipeline();
     zonesRef.current = zones;
-    const yolo = new YoloCardModel({ confThr: 0.22 });
+    const yolo = new YoloCardModel({ confThr: 0.12 });
     yoloRef.current = yolo;
+    setPipeDiag((d) => ({ ...d, yolo: 'LOADING' }));
+    pushLog('YOLO load start → /models/playing-cards.onnx');
     void yolo
       .load('/models/playing-cards.onnx')
       .then(() => {
         setYoloReady(true);
+        setPipeDiag((d) => ({ ...d, yolo: 'ON', yoloError: '' }));
+        pushLog('YOLO ON — playing-cards.onnx (52 classes, imgsz=320)');
         setDiag((d) => (d.includes('YOLO') ? d : `${d} · YOLO OK`));
       })
       .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
         console.warn('YOLO load failed', err);
+        setPipeDiag((d) => ({ ...d, yolo: 'ERROR', yoloError: msg }));
+        pushLog(`YOLO ERROR load: ${msg}`);
         setDiag((d) => `${d} · YOLO off`);
       });
-  }, []);
+  }, [pushLog]);
 
   useEffect(() => {
     zonesRef.current = zones;
@@ -107,7 +149,6 @@ export function CameraPage() {
     if (videoRef.current) {
       videoRef.current.srcObject = stream;
       await videoRef.current.play();
-      // Wait for real dimensions then set wrap ratio (no stretch)
       const v = videoRef.current;
       const applyRatio = () => {
         const wrap = v.parentElement;
@@ -118,8 +159,10 @@ export function CameraPage() {
       else v.onloadedmetadata = applyRatio;
     }
     setRunning(true);
+    setPipeDiag((d) => ({ ...d, camera: 'ON' }));
+    pushLog(`CAMERA ON ${stream.getVideoTracks()[0]?.label || ''}`);
     setDiag('Caméra OK — définis BANQUE puis P1 P2 P3');
-  }, []);
+  }, [pushLog]);
 
   const lockZones = useCallback(() => {
     const pipe = pipelineRef.current;
@@ -130,7 +173,6 @@ export function CameraPage() {
       setDiag('Il manque une zone — finis les 4 rectangles');
       return;
     }
-    // Force a fresh video → canvas draw, then snapshot empty table
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (ctx && video && video.videoWidth) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -150,10 +192,14 @@ export function CameraPage() {
       emptyFrame,
     );
     setLocked(true);
+    yoloHitsRef.current = [];
+    pushLog(
+      `ZONES LOCK ${canvas.width}x${canvas.height} baseline=${pipe.hasBaselines() ? 'yes' : 'no'}`,
+    );
     setDiag(
       pipe.hasBaselines()
-        ? 'Baseline OK — pose une carte dans une zone'
-        : 'Zones OK (sans baseline) — pose une carte',
+        ? 'Baseline OK — pose une carte (YOLO scanne chaque zone)'
+        : 'Zones OK — pose une carte',
     );
     emitCalibration({
       homography: cal.homography,
@@ -169,7 +215,7 @@ export function CameraPage() {
     } catch {
       /* ignore */
     }
-  }, [zones, emitCalibration, sessionId]);
+  }, [zones, emitCalibration, sessionId, pushLog]);
 
   const recaptureBaseline = useCallback(() => {
     const pipe = pipelineRef.current;
@@ -184,16 +230,19 @@ export function CameraPage() {
     const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const ok = pipe.captureEmptyBaselines(frame);
     pipe.resetTracking();
+    yoloHitsRef.current = [];
+    pushLog(`BASELINE recapture ok=${ok}`);
     setDiag(
       ok
         ? 'Nouvelle baseline (table vide) — repose les cartes'
         : 'Baseline échouée — recalibre',
     );
-  }, [locked]);
+  }, [locked, pushLog]);
 
   const resetZones = useCallback(() => {
     pipelineRef.current?.setCalibration(null);
     pipelineRef.current?.resetTracking();
+    yoloHitsRef.current = [];
     setZones({});
     setStepIndex(0);
     setTapPhase('TL');
@@ -201,12 +250,13 @@ export function CameraPage() {
     setPreviewCorner(null);
     setLocked(false);
     setDiag('Recalibrage — touche coin HAUT-GAUCHE de la BANQUE');
+    pushLog('RECALIBRER');
     try {
       localStorage.removeItem(`bk_zones_${sessionId.toUpperCase()}`);
     } catch {
       /* ignore */
     }
-  }, [sessionId]);
+  }, [sessionId, pushLog]);
 
   useEffect(() => {
     if (!running) return;
@@ -221,10 +271,8 @@ export function CameraPage() {
     const loop = () => {
       rafRef.current = requestAnimationFrame(loop);
       if (video.readyState < 2) return;
-
       if (!video.videoWidth) return;
-      // Native aspect, ~640 on the long side — never squash.
-      // After lock, FREEZE size so zone coords stay valid.
+
       let w = canvas.width;
       let h = canvas.height;
       if (!locked || !w || !h) {
@@ -246,34 +294,59 @@ export function CameraPage() {
       ctx.drawImage(video, 0, 0, w, h);
       const frame = ctx.getImageData(0, 0, w, h);
 
-      // Sanity: black/empty frame = canvas pipeline broken
       let sampleSum = 0;
       for (let i = 0; i < 64; i++) {
         const idx = (i * 97 * 4) % (frame.data.length - 4);
         sampleSum += frame.data[idx] + frame.data[idx + 1] + frame.data[idx + 2];
       }
-      const frameAlive = sampleSum / (64 * 3) > 4;
+      const frameMean = sampleSum / (64 * 3);
+      const frameAlive = frameMean > 4;
 
       const pipe = pipelineRef.current;
       if (!pipe) return;
 
       frameCountRef.current += 1;
-      // Kick YOLO every 4th frame (async, non-blocking)
       const yolo = yoloRef.current;
+      const zmap = zonesRef.current;
+
+      // YOLO every 3rd frame on each locked zone crop
       if (
         locked &&
         yolo?.ready &&
         !yoloBusyRef.current &&
-        frameCountRef.current % 4 === 0
+        frameAlive &&
+        frameCountRef.current % 3 === 0
       ) {
+        const zoneList = ZONE_ORDER.filter((z) => zmap[z]).map((z) => ({
+          zone: z as ZoneId,
+          rect: zmap[z]!,
+        }));
         yoloBusyRef.current = true;
+        pushLog(
+          `frame reçue ${w}x${h} mean=${frameMean.toFixed(1)} → preprocessing ${zoneList.length} ROI`,
+        );
         void yolo
-          .detect(frame)
+          .detectZones(frame, zoneList)
           .then((hits) => {
             yoloHitsRef.current = hits;
+            const dbg = yolo.getLastDebug();
+            const lines = hits.map(
+              (h) =>
+                `${h.zone} ${h.label} ${(h.confidence * 100).toFixed(0)}% @(${Math.round(h.bbox.x)},${Math.round(h.bbox.y)})`,
+            );
+            pushLog(
+              `inference YOLO ${dbg?.inferenceMs ?? '?'}ms maxScore=${(dbg?.rawMaxScore ?? 0).toFixed(3)} → détections=${hits.length}`,
+            );
+            if (lines.length) {
+              pushLog(`coords/zones: ${lines.join(' | ')}`);
+            } else if (dbg?.perRoi?.length) {
+              pushLog(
+                `0 hit — ROI scores: ${dbg.perRoi.map((r) => `${r.zone}:${r.maxScore}`).join(' ')}`,
+              );
+            }
           })
-          .catch(() => {
-            /* keep last hits */
+          .catch((err) => {
+            pushLog(`YOLO infer ERROR: ${err instanceof Error ? err.message : err}`);
           })
           .finally(() => {
             yoloBusyRef.current = false;
@@ -290,65 +363,93 @@ export function CameraPage() {
           confidence: h.confidence,
         })),
       });
+
+      // Prefer YOLO count for DETECTIONS metric when available
+      const detCount = Math.max(result.metrics.detections, yoloHits.length);
+
       const nowUi = performance.now();
-      if (nowUi - lastUi > 250) {
+      if (nowUi - lastUi > 300) {
         lastUi = nowUi;
         setMetrics({
           fps: result.metrics.fps,
           latencyMs: result.metrics.latencyMs,
-          detections: result.metrics.detections,
-          tracks: result.metrics.tracks,
+          detections: detCount,
+          tracks: result.tracks.length,
         });
+        const yoloDbg = yoloRef.current?.getLastDebug();
+        setPipeDiag({
+          camera: 'ON',
+          frame: frameAlive ? 'OK' : 'NOIR',
+          frameMean: Math.round(frameMean * 10) / 10,
+          yolo: yoloReady ? 'ON' : yoloRef.current?.ready ? 'ON' : 'LOADING',
+          yoloError: yoloDbg?.error || '',
+          detections: detCount,
+          yoloHits: yoloHits.length,
+          rawMaxScore: yoloDbg?.rawMaxScore ?? 0,
+          inferenceMs: yoloDbg?.inferenceMs ?? 0,
+          lastLog: [...logRef.current],
+        });
+
         if (!frameAlive) {
           setDiag('FRAME NOIR — recharge la page caméra');
+        } else if (locked && yoloHits.length > 0) {
+          const top = yoloHits[0];
+          setDiag(
+            `YOLO ${top.zone} → ${top.label} ${Math.round(top.confidence * 100)}% · DET=${detCount}`,
+          );
         } else if (locked && result.cards.length > 0) {
           const top = result.cards[0];
           const tag = top.lastKnownCard
             ? `${top.lastKnownCard.rank}${top.lastKnownCard.suit[0]}`
             : top.status;
-          setDiag(
-            `Détecté: ${result.metrics.detections} · ${top.zone ?? '?'} ${tag}${yoloReady ? ' · YOLO' : ''}`,
-          );
-        } else if (locked && pipe.hasBaselines()) {
+          setDiag(`Détecté: ${detCount} · ${top.zone ?? '?'} ${tag}`);
+        } else if (locked) {
           const scores = pipe.getZoneScores();
           const best = [...scores].sort((a, b) => b.score - a.score)[0];
-          if (best) {
-            setDiag(
-              `Scan ${best.zone} score ${best.score.toFixed(1)} · YOLO ${yoloHits.length}${yoloReady ? '' : '…'}`,
-            );
-          }
+          setDiag(
+            best
+              ? `Scan ${ZONE_LABEL[best.zone as ZoneKey] ?? best.zone} score ${best.score.toFixed(1)} · YOLO ${yoloHits.length} (max ${(yoloDbg?.rawMaxScore ?? 0).toFixed(2)})`
+              : `En attente carte · YOLO ${yoloReady ? 'ON' : '…'}`,
+          );
         }
       }
 
       octx.clearRect(0, 0, w, h);
 
-      // Draw defined / locked zones + live presence scores
-      const zmap = zonesRef.current;
       const scores = locked ? pipe.getZoneScores() : [];
       const scoreByZone = new Map(scores.map((s) => [s.zone, s]));
       for (const key of ZONE_ORDER) {
         const rect = zmap[key];
         if (!rect) continue;
         const sc = scoreByZone.get(key);
-        octx.strokeStyle = sc?.present ? '#3d9b6e' : ZONE_COLOR[key];
+        const yoloInZone = yoloHits.filter((h) => h.zone === key);
+        const present = !!sc?.present || yoloInZone.length > 0;
+        octx.strokeStyle = present ? '#3d9b6e' : ZONE_COLOR[key];
         octx.lineWidth = locked ? 3 : 2;
         octx.strokeRect(rect.x, rect.y, rect.w, rect.h);
-        octx.fillStyle = (sc?.present ? '#3d9b6e' : ZONE_COLOR[key]) + '33';
+        octx.fillStyle = (present ? '#3d9b6e' : ZONE_COLOR[key]) + '33';
         octx.fillRect(rect.x, rect.y, rect.w, rect.h);
-        octx.fillStyle = sc?.present ? '#3d9b6e' : ZONE_COLOR[key];
+        octx.fillStyle = present ? '#3d9b6e' : ZONE_COLOR[key];
         octx.font = 'bold 14px Outfit, sans-serif';
         octx.fillText(ZONE_LABEL[key], rect.x + 6, rect.y + 18);
-        if (locked && sc) {
+        if (locked) {
           octx.font = '11px monospace';
-          octx.fillText(
-            `${sc.present ? 'CARD' : 'empty'} ${sc.score.toFixed(1)}`,
-            rect.x + 6,
-            rect.y + 34,
-          );
+          if (yoloInZone[0]) {
+            octx.fillText(
+              `CARD ${yoloInZone[0].label} ${(yoloInZone[0].confidence * 100).toFixed(0)}%`,
+              rect.x + 6,
+              rect.y + 34,
+            );
+          } else if (sc) {
+            octx.fillText(
+              `${sc.present ? 'CARD' : 'empty'} ${sc.score.toFixed(1)}`,
+              rect.x + 6,
+              rect.y + 34,
+            );
+          }
         }
       }
 
-      // Preview first tap + rubber band
       if (firstTap && !locked) {
         octx.fillStyle = '#fff';
         octx.beginPath();
@@ -363,8 +464,24 @@ export function CameraPage() {
         }
       }
 
-      // Active card tracks
+      // YOLO boxes (cyan)
+      for (const hit of yoloHits) {
+        octx.strokeStyle = '#2ec4b6';
+        octx.lineWidth = 2;
+        octx.strokeRect(hit.bbox.x, hit.bbox.y, hit.bbox.w, hit.bbox.h);
+        octx.fillStyle = 'rgba(0,0,0,0.75)';
+        octx.fillRect(hit.bbox.x, Math.max(0, hit.bbox.y - 16), 90, 16);
+        octx.fillStyle = '#2ec4b6';
+        octx.font = '11px monospace';
+        octx.fillText(
+          `${hit.label} ${Math.round(hit.confidence * 100)}%`,
+          hit.bbox.x + 2,
+          Math.max(12, hit.bbox.y - 4),
+        );
+      }
+
       for (const t of result.cards) {
+        if (yoloHits.some((h) => h.zone === t.zone)) continue;
         octx.strokeStyle =
           t.status === 'CONFIRMED'
             ? '#3d9b6e'
@@ -373,28 +490,15 @@ export function CameraPage() {
               : '#d4b56a';
         octx.lineWidth = 2;
         octx.strokeRect(t.bbox.x, t.bbox.y, t.bbox.w, t.bbox.h);
-        const label = t.lastKnownCard
-          ? `${t.lastKnownCard.rank}${t.lastKnownCard.suit[0]} ${Math.round(t.confidence * 100)}%`
-          : `${t.status}`;
-        octx.fillStyle = 'rgba(0,0,0,0.7)';
-        octx.fillRect(t.bbox.x, Math.max(0, t.bbox.y - 16), Math.min(160, t.bbox.w + 40), 16);
-        octx.fillStyle = '#e8f0ea';
-        octx.font = '11px monospace';
-        octx.fillText(
-          `${t.zone ?? '?'} ${label}`,
-          t.bbox.x + 2,
-          Math.max(12, t.bbox.y - 4),
-        );
       }
 
       for (const ev of result.events) {
         if (ev.type === 'CARD_UPDATE') {
-          setDiag(
-            `${ev.zone} → ${ev.status} ${ev.rank ?? '?'}${ev.suit ? '' : ''} ${Math.round(ev.confidence * 100)}%`,
+          pushLog(
+            `EVENT CARD_UPDATE ${ev.zone} ${ev.status} ${ev.rank ?? '?'}${ev.suit ? '' : ''} conf=${Math.round(ev.confidence * 100)}%`,
           );
           emitCard(ev);
         } else if (ev.type === 'MARKER_ACTION') {
-          setDiag(`Marker ${ev.action} ${ev.zone}`);
           emitMarker(ev);
         }
       }
@@ -408,9 +512,19 @@ export function CameraPage() {
 
     rafRef.current = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [running, locked, firstTap, previewCorner, currentZone, emitCard, emitMarker, emitMetrics]);
+  }, [
+    running,
+    locked,
+    firstTap,
+    previewCorner,
+    currentZone,
+    emitCard,
+    emitMarker,
+    emitMetrics,
+    yoloReady,
+    pushLog,
+  ]);
 
-  /** Map screen tap → canvas pixels (wrap ratio = camera ratio → linear map). */
   function canvasPointFromClient(
     el: HTMLCanvasElement,
     clientX: number,
@@ -527,7 +641,6 @@ export function CameraPage() {
 
       <div className="video-wrap">
         <video ref={videoRef} playsInline muted />
-        {/* Must NOT be display:none — mobile browsers return black getImageData otherwise */}
         <canvas ref={canvasRef} className="process-canvas" aria-hidden />
         <canvas
           ref={overlayRef}
@@ -565,6 +678,60 @@ export function CameraPage() {
       >
         {stepHelp}
       </p>
+
+      {/* Diagnostic panel */}
+      <div className="diag-panel">
+        <div className="diag-row">
+          <span>CAMERA</span>
+          <strong className={pipeDiag.camera === 'ON' ? 'ok' : 'bad'}>
+            {pipeDiag.camera}
+          </strong>
+        </div>
+        <div className="diag-row">
+          <span>FRAME</span>
+          <strong className={pipeDiag.frame === 'OK' ? 'ok' : 'bad'}>
+            {pipeDiag.frame}
+            {pipeDiag.frame !== '—' ? ` (${pipeDiag.frameMean})` : ''}
+          </strong>
+        </div>
+        <div className="diag-row">
+          <span>YOLO</span>
+          <strong className={pipeDiag.yolo === 'ON' ? 'ok' : 'bad'}>
+            {pipeDiag.yolo}
+            {pipeDiag.inferenceMs ? ` ${pipeDiag.inferenceMs}ms` : ''}
+          </strong>
+        </div>
+        <div className="diag-row">
+          <span>DETECTIONS</span>
+          <strong className={pipeDiag.detections > 0 ? 'ok' : ''}>
+            {pipeDiag.detections}
+          </strong>
+        </div>
+        <div className="diag-row">
+          <span>YOLO HITS</span>
+          <strong>{pipeDiag.yoloHits}</strong>
+        </div>
+        <div className="diag-row">
+          <span>MAX SCORE</span>
+          <strong>{pipeDiag.rawMaxScore.toFixed(3)}</strong>
+        </div>
+      </div>
+
+      {pipeDiag.yoloError && (
+        <p style={{ margin: 0, color: '#c45c5c', fontSize: '0.8rem' }}>
+          YOLO err: {pipeDiag.yoloError}
+        </p>
+      )}
+
+      <div className="diag-log">
+        {pipeDiag.lastLog.length === 0 ? (
+          <div className="diag-log-empty">Logs pipeline…</div>
+        ) : (
+          pipeDiag.lastLog.map((line, i) => (
+            <div key={`${i}-${line.slice(0, 24)}`}>{line}</div>
+          ))
+        )}
+      </div>
 
       <div className="metrics">
         <div>

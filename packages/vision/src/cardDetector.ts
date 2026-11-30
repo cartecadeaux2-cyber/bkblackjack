@@ -350,8 +350,8 @@ function scoreAgainstBaseline(
     edgeBoost * 0.35 +
     changeFrac * 40;
 
-  // Very low bar: a white card on felt easily exceeds 15–40
-  const present = score >= 7 || meanDiff >= 6 || changeFrac >= 0.05 || mad >= 9;
+  // Low bar: white/printed card on felt should clear this easily
+  const present = score >= 5 || meanDiff >= 4 || changeFrac >= 0.03 || mad >= 6;
 
   return { score, meanDiff, present };
 }
