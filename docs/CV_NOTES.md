@@ -3,7 +3,7 @@
 ## Pipeline (réel, pas une démo string-matching)
 
 1. **Calibration** — 4 coins → homographie 3×3 → plan table virtuel + ROI P1/P2/P3/DEALER/BET  
-2. **CardDetector** — masque luminosité adaptatif dans chaque ROI → composantes connexes → filtre ratio carte (~1.4) → NMS  
+2. **CardDetector** — au VERROUILLER, snapshot **baseline table vide** par zone → détection = diff luminosité vs baseline + contours → composantes connexes → NMS. (Pas de YOLO : pas de poids entraînés cartes ; COCO ne voit pas les playing cards.)  
 3. **ObjectTracker** — association IoU, identité persistante, MOVING → CANDIDATE → CONFIRMED  
 4. **CardClassifier** — warp bilinéaire du crop → détection face-down → NCC vs banque de templates rang/couleur  
 5. **MarkerDetector** — seuils HSV rouge/bleu → blobs circulaires → zone joueur → event one-shot + cooldown serveur  

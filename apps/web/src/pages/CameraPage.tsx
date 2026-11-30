@@ -56,8 +56,10 @@ export function CameraPage() {
   const allZonesReady = ZONE_ORDER.every((z) => zones[z]);
 
   const stepHelp = useMemo(() => {
-    if (locked) return 'Zones verrouillées — détection active';
-    if (!currentZone) return 'Toutes les zones sont prêtes — VERROUILLER';
+    if (locked) return 'Détection active (diff vs table vide)';
+    if (!currentZone) {
+      return 'Zones prêtes — enlève les cartes, puis VERROUILLER';
+    }
     const label = ZONE_LABEL[currentZone];
     if (tapPhase === 'TL') {
       return `Étape ${stepIndex + 1}/4 — ${label} : touche le coin HAUT-GAUCHE`;
@@ -109,18 +111,28 @@ export function CameraPage() {
       setDiag('Il manque une zone — finis les 4 rectangles');
       return;
     }
+    // Snapshot empty table NOW — detection compares against this baseline
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const emptyFrame = ctx
+      ? ctx.getImageData(0, 0, canvas.width, canvas.height)
+      : null;
     const payload: Partial<Record<ZoneId, Rect>> = {
       DEALER: zones.DEALER,
       PLAYER_1: zones.PLAYER_1,
       PLAYER_2: zones.PLAYER_2,
       PLAYER_3: zones.PLAYER_3,
     };
-    const cal = pipe.calibrateFromImageZones(payload, {
-      width: canvas.width,
-      height: canvas.height,
-    });
+    const cal = pipe.calibrateFromImageZones(
+      payload,
+      { width: canvas.width, height: canvas.height },
+      emptyFrame,
+    );
     setLocked(true);
-    setDiag('Zones verrouillées — posez des cartes');
+    setDiag(
+      pipe.hasBaselines()
+        ? 'Baseline OK — pose une carte dans une zone'
+        : 'Zones OK (sans baseline) — pose une carte',
+    );
     emitCalibration({
       homography: cal.homography,
       zones: cal.zones,
@@ -136,6 +148,22 @@ export function CameraPage() {
       /* ignore */
     }
   }, [zones, emitCalibration, sessionId]);
+
+  const recaptureBaseline = useCallback(() => {
+    const pipe = pipelineRef.current;
+    const canvas = canvasRef.current;
+    if (!pipe || !canvas || !locked) return;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const ok = pipe.captureEmptyBaselines(frame);
+    pipe.resetTracking();
+    setDiag(
+      ok
+        ? 'Nouvelle baseline (table vide) — repose les cartes'
+        : 'Baseline échouée — recalibre',
+    );
+  }, [locked]);
 
   const resetZones = useCallback(() => {
     pipelineRef.current?.setCalibration(null);
@@ -168,20 +196,25 @@ export function CameraPage() {
       if (video.readyState < 2) return;
 
       if (!video.videoWidth) return;
-      // Native aspect, ~480 on the long side — never squash
-      const longSide = 480;
-      const landscape = video.videoWidth >= video.videoHeight;
-      const w = landscape
-        ? longSide
-        : Math.round((video.videoWidth / video.videoHeight) * longSide);
-      const h = landscape
-        ? Math.round((video.videoHeight / video.videoWidth) * longSide)
-        : longSide;
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-        overlay.width = w;
-        overlay.height = h;
+      // Native aspect, ~640 on the long side — never squash.
+      // After lock, FREEZE size so zone coords stay valid.
+      let w = canvas.width;
+      let h = canvas.height;
+      if (!locked || !w || !h) {
+        const longSide = 640;
+        const landscape = video.videoWidth >= video.videoHeight;
+        w = landscape
+          ? longSide
+          : Math.round((video.videoWidth / video.videoHeight) * longSide);
+        h = landscape
+          ? Math.round((video.videoHeight / video.videoWidth) * longSide)
+          : longSide;
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+          overlay.width = w;
+          overlay.height = h;
+        }
       }
       ctx.drawImage(video, 0, 0, w, h);
       const frame = ctx.getImageData(0, 0, w, h);
@@ -469,7 +502,12 @@ export function CameraPage() {
         )}
         {!locked && allZonesReady && (
           <button className="btn btn-primary" onClick={lockZones}>
-            VERROUILLER LES ZONES
+            VERROUILLER (table vide)
+          </button>
+        )}
+        {locked && (
+          <button className="btn" onClick={recaptureBaseline}>
+            BASELINE VIDE
           </button>
         )}
         {!locked && (

@@ -75,6 +75,7 @@ export class VisionPipeline {
 
   setCalibration(cal: CalibrationData | null): void {
     this.calibration = cal;
+    if (!cal) this.detector.clearBaselines();
   }
 
   calibrateFromCorners(
@@ -98,11 +99,27 @@ export class VisionPipeline {
   calibrateFromImageZones(
     zones: Partial<Record<ZoneId, Rect>>,
     imageSize: { width: number; height: number },
+    emptyFrame?: ImageData | null,
   ): CalibrationData {
     const cal = buildCalibrationFromImageZones({ zones, imageSize });
     this.calibration = cal;
     this.resetTracking();
+    this.detector.clearBaselines();
+    if (emptyFrame) {
+      this.detector.captureBaselines(emptyFrame, cal);
+    }
     return cal;
+  }
+
+  /** Re-capture empty baselines (zones must stay empty). */
+  captureEmptyBaselines(frame: ImageData): boolean {
+    if (!this.calibration) return false;
+    this.detector.captureBaselines(frame, this.calibration);
+    return this.detector.hasBaselines();
+  }
+
+  hasBaselines(): boolean {
+    return this.detector.hasBaselines();
   }
 
   resetTracking(): void {
@@ -184,13 +201,12 @@ export class VisionPipeline {
         this.cfg.confirmConfidence,
       );
 
-      // Presence fallback: if we see a blob in a zone but rank is unsure,
-      // still surface NEEDS_CONFIRMATION so the UI/engine knows a card appeared.
+      // Presence fallback: blob in zone → announce even if rank is unsure.
       if (
-        !cls.isFaceDown &&
-        (!cls.rank || !cls.suit) &&
         status !== 'HIDDEN' &&
-        track.age >= 2
+        status !== 'CONFIRMED' &&
+        track.age >= 1 &&
+        (!cls.rank || !cls.suit || cls.confidence < this.cfg.confirmConfidence)
       ) {
         status = 'NEEDS_CONFIRMATION';
       }
