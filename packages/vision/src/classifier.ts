@@ -125,7 +125,7 @@ export class CardClassifier {
 }
 
 export function rotate90CW(img: ImageData): ImageData {
-  const out = new ImageData(img.height, img.width);
+  const out = allocImageData(img.height, img.width);
   for (let y = 0; y < img.height; y++) {
     for (let x = 0; x < img.width; x++) {
       const si = (y * img.width + x) * 4;
@@ -187,8 +187,20 @@ function extractSuitRoi(img: ImageData): ImageData | null {
   return crop(img, { x: 2, y, w, h });
 }
 
+function allocImageData(w: number, h: number): ImageData {
+  const data = new Uint8ClampedArray(Math.max(0, w) * Math.max(0, h) * 4);
+  if (typeof ImageData !== 'undefined') {
+    try {
+      return new ImageData(data, w, h);
+    } catch {
+      /* node / odd envs */
+    }
+  }
+  return { data, width: w, height: h, colorSpace: 'srgb' } as ImageData;
+}
+
 export function crop(img: ImageData, r: Rect): ImageData {
-  const out = new ImageData(r.w, r.h);
+  const out = allocImageData(r.w, r.h);
   for (let y = 0; y < r.h; y++) {
     for (let x = 0; x < r.w; x++) {
       const sx = r.x + x;
@@ -326,7 +338,7 @@ export function warpQuadToRect(
   outH: number,
 ): ImageData {
   const [tl, tr, br, bl] = orderCorners(corners);
-  const out = new ImageData(outW, outH);
+  const out = allocImageData(outW, outH);
   for (let y = 0; y < outH; y++) {
     const v = y / (outH - 1 || 1);
     for (let x = 0; x < outW; x++) {
