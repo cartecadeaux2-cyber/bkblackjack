@@ -4,7 +4,8 @@ import {
   buildCalibrationFromImageZones,
   suggestTableCorners,
 } from './calibration.js';
-import type { Rect } from './types.js';
+import { iou } from './geometry.js';
+import type { DetectionCandidate, Rect } from './types.js';
 import { CardDetector, zoneForRect } from './cardDetector.js';
 import {
   buildProceduralTemplates,
@@ -20,6 +21,10 @@ import type {
   VisionEvent,
   VisionFrameResult,
 } from './types.js';
+
+function iouRect(a: Rect, b: Rect): number {
+  return iou(a, b);
+}
 
 export interface PipelineConfig {
   confirmVotes: number;
@@ -135,8 +140,27 @@ export class VisionPipeline {
 
   processFrame(
     frame: ImageData,
-    now = typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    nowOrExtra?:
+      | number
+      | {
+          now?: number;
+          extraDetections?: DetectionCandidate[];
+          /** YOLO (or other) rank/suit hints keyed by rough bbox id */
+          labels?: Array<{
+            bbox: Rect;
+            rank: string;
+            suit: string;
+            confidence: number;
+          }>;
+        },
   ): VisionFrameResult {
+    const opts =
+      typeof nowOrExtra === 'number' || nowOrExtra === undefined
+        ? { now: nowOrExtra }
+        : nowOrExtra;
+    const now =
+      opts.now ??
+      (typeof performance !== 'undefined' ? performance.now() : Date.now());
     const t0 = now;
     const nowMs = () =>
       typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -161,6 +185,9 @@ export class VisionPipeline {
     }
 
     const cardDets = this.detector.detect(frame, this.calibration);
+    if (opts.extraDetections?.length) {
+      cardDets.push(...opts.extraDetections);
+    }
     if (this.calibration) {
       for (const d of cardDets) {
         d.zone = zoneForRect(d.bbox, this.calibration) ?? d.zone;
@@ -182,19 +209,38 @@ export class VisionPipeline {
     for (const track of toClassify) {
       if (!track.zone) continue;
 
-      const warped = warpQuadToRect(
-        frame,
-        [
-          { x: track.bbox.x, y: track.bbox.y },
-          { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
-          { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
-          { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
-        ],
-        100,
-        150,
-      );
+      // Prefer external ML label if IoU matches
+      const yoloHit = opts.labels?.find((l) => iouRect(l.bbox, track.bbox) > 0.2);
 
-      const cls = this.classifier.classify(warped);
+      let cls = {
+        rank: null as string | null,
+        suit: null as string | null,
+        confidence: 0,
+        isFaceDown: false,
+      };
+
+      if (yoloHit) {
+        cls = {
+          rank: yoloHit.rank,
+          suit: yoloHit.suit,
+          confidence: Math.max(0.7, yoloHit.confidence),
+          isFaceDown: false,
+        };
+      } else {
+        const warped = warpQuadToRect(
+          frame,
+          [
+            { x: track.bbox.x, y: track.bbox.y },
+            { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
+            { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
+            { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
+          ],
+          100,
+          150,
+        );
+        cls = this.classifier.classify(warped);
+      }
+
       let status = this.cardTracker.setClassification(
         track.trackingId,
         cls.rank,

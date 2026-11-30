@@ -14,7 +14,9 @@ coverage
 .netlify
 tmp-*
 *.zip
-
+models/*.pt
 
 # Local Netlify folder
 .netlify
+
+models/

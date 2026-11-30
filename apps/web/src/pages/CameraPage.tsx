@@ -8,6 +8,7 @@ import {
   type Rect,
 } from '@bk/vision';
 import { useSessionSocket } from '../hooks/useSessionSocket';
+import { YoloCardModel, type YoloCardHit } from '../vision/yoloCards';
 
 type ZoneKey = 'DEALER' | 'PLAYER_1' | 'PLAYER_2' | 'PLAYER_3';
 
@@ -33,11 +34,16 @@ export function CameraPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const pipelineRef = useRef<VisionPipeline | null>(null);
+  const yoloRef = useRef<YoloCardModel | null>(null);
+  const yoloHitsRef = useRef<YoloCardHit[]>([]);
+  const yoloBusyRef = useRef(false);
+  const frameCountRef = useRef(0);
   const rafRef = useRef<number>(0);
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const lastTapAt = useRef(0);
 
   const [running, setRunning] = useState(false);
+  const [yoloReady, setYoloReady] = useState(false);
   const [metrics, setMetrics] = useState({ fps: 0, latencyMs: 0, detections: 0, tracks: 0 });
   const [locked, setLocked] = useState(false);
   const [diag, setDiag] = useState('Démarre la caméra, puis définis les zones');
@@ -70,6 +76,18 @@ export function CameraPage() {
   useEffect(() => {
     pipelineRef.current = new VisionPipeline();
     zonesRef.current = zones;
+    const yolo = new YoloCardModel({ confThr: 0.22 });
+    yoloRef.current = yolo;
+    void yolo
+      .load('/models/playing-cards.onnx')
+      .then(() => {
+        setYoloReady(true);
+        setDiag((d) => (d.includes('YOLO') ? d : `${d} · YOLO OK`));
+      })
+      .catch((err) => {
+        console.warn('YOLO load failed', err);
+        setDiag((d) => `${d} · YOLO off`);
+      });
   }, []);
 
   useEffect(() => {
@@ -239,7 +257,39 @@ export function CameraPage() {
       const pipe = pipelineRef.current;
       if (!pipe) return;
 
-      const result = pipe.processFrame(frame);
+      frameCountRef.current += 1;
+      // Kick YOLO every 4th frame (async, non-blocking)
+      const yolo = yoloRef.current;
+      if (
+        locked &&
+        yolo?.ready &&
+        !yoloBusyRef.current &&
+        frameCountRef.current % 4 === 0
+      ) {
+        yoloBusyRef.current = true;
+        void yolo
+          .detect(frame)
+          .then((hits) => {
+            yoloHitsRef.current = hits;
+          })
+          .catch(() => {
+            /* keep last hits */
+          })
+          .finally(() => {
+            yoloBusyRef.current = false;
+          });
+      }
+
+      const yoloHits = locked ? yoloHitsRef.current : [];
+      const result = pipe.processFrame(frame, {
+        extraDetections: yoloHits.map((h) => h.candidate),
+        labels: yoloHits.map((h) => ({
+          bbox: h.bbox,
+          rank: h.rank,
+          suit: h.suit,
+          confidence: h.confidence,
+        })),
+      });
       const nowUi = performance.now();
       if (nowUi - lastUi > 250) {
         lastUi = nowUi;
@@ -257,14 +307,14 @@ export function CameraPage() {
             ? `${top.lastKnownCard.rank}${top.lastKnownCard.suit[0]}`
             : top.status;
           setDiag(
-            `Détecté: ${result.metrics.detections} · ${top.zone ?? '?'} ${tag}`,
+            `Détecté: ${result.metrics.detections} · ${top.zone ?? '?'} ${tag}${yoloReady ? ' · YOLO' : ''}`,
           );
         } else if (locked && pipe.hasBaselines()) {
           const scores = pipe.getZoneScores();
           const best = [...scores].sort((a, b) => b.score - a.score)[0];
           if (best) {
             setDiag(
-              `Scan ${best.zone} score ${best.score.toFixed(1)} (seuil 7) — pose une carte`,
+              `Scan ${best.zone} score ${best.score.toFixed(1)} · YOLO ${yoloHits.length}${yoloReady ? '' : '…'}`,
             );
           }
         }
@@ -469,6 +519,9 @@ export function CameraPage() {
         </span>
         <span className={`status-pill ${locked ? 'ok' : 'bad'}`} style={{ marginLeft: 8 }}>
           {locked ? 'ZONES LOCK' : 'SETUP ZONES'}
+        </span>
+        <span className={`status-pill ${yoloReady ? 'ok' : 'bad'}`} style={{ marginLeft: 8 }}>
+          {yoloReady ? 'YOLO ON' : 'YOLO…'}
         </span>
       </div>
 
