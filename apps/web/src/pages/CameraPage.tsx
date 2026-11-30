@@ -100,15 +100,16 @@ export function CameraPage() {
   const pipelineRef = useRef<VisionPipeline | null>(null);
   const presenceRef = useRef(
     new ZonePresenceTracker({
-      borderInsetFrac: 0.12,
-      confirmFrames: 3,
+      borderInsetFrac: 0.06, // catch cards near zone edges faster
+      confirmFrames: 1, // CARD ENTERED ASAP — identify still uses existing pipeline
       clearFrames: 12, // anti-flicker: stay PRESENT until long absence
+      minMad: 11,
+      minBlobFrac: 0.06,
     }),
   );
   const yoloIdRef = useRef(new YoloZoneIdentity());
   const markerRef = useRef(new MarkerDetector());
   const markerCooldownRef = useRef<Record<string, number>>({});
-  const markerFrameRef = useRef(0);
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const phaseRef = useRef<AppPhase>('SETUP');
   const prevPresence = useRef<Partial<Record<ZoneKey, PresencePhase>>>({});
@@ -582,14 +583,9 @@ export function CameraPage() {
           );
         }
 
-        // RED=STAND / BLUE=HIT — only active player zone, short confirm + cooldown
-        markerFrameRef.current += 1;
+        // RED=STAND / BLUE=HIT — every frame on active zone only (fast, 1 action)
         const gs = gameStateRef.current;
-        if (
-          gs?.phase === 'PLAYER_TURN' &&
-          gs.activeSeat &&
-          markerFrameRef.current % 2 === 0
-        ) {
+        if (gs?.phase === 'PLAYER_TURN' && gs.activeSeat) {
           const activeZ = seatZone(gs.activeSeat);
           if (activeZ && zmap[activeZ] && !awaitAbsentRef.current[activeZ]) {
             const { red, blue } = markerRef.current.detectInZones(frame, [
@@ -605,7 +601,7 @@ export function CameraPage() {
               if (!hit) return;
               const key = `${activeZ}:${action}`;
               const last = markerCooldownRef.current[key] ?? 0;
-              if (nowMs - last < 2200) return;
+              if (nowMs - last < 1800) return;
               markerCooldownRef.current[key] = nowMs;
               emitMarker({
                 zone: activeZ,

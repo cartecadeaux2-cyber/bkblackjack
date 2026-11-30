@@ -117,6 +117,20 @@ export class YoloZoneIdentity {
   private tracks = new Map<ZoneKey, ZoneTrack>();
   private zoneRects = new Map<ZoneKey, Rect>();
   private lastInferMs = 0;
+  /** Latest frame waiting while an infer is in flight — never drop arrivals */
+  private pending: {
+    frame: ImageData;
+    presentZones: Array<{ zone: ZoneKey; rect: Rect }>;
+    sessionId: string;
+    onUpdate: (
+      zone: ZoneKey,
+      view: ZoneIdentityView,
+      confirmedNew: string | null,
+    ) => void;
+    allZones?: Array<{ zone: ZoneKey; rect: Rect }>;
+    allowDealerHole: boolean;
+    focusZone: ZoneKey | null;
+  } | null = null;
   /** Camera wires emitCard(HIDDEN) here — DEALER hole only */
   onHiddenHole: ((trackingId: string) => void) | null = null;
   /** Fired once per cardInstanceId when rank is confirmed (voice + UI) */
@@ -217,7 +231,20 @@ export class YoloZoneIdentity {
     /** Prefer refining this zone first (active seat / deal target) */
     focusZone?: ZoneKey | null,
   ): void {
-    if (this.busy || !this.model.ready || !presentZones.length) return;
+    if (!this.model.ready || !presentZones.length) return;
+    // While busy: keep ONLY the latest frame (arrival reactivity, no dropped cards)
+    if (this.busy) {
+      this.pending = {
+        frame,
+        presentZones,
+        sessionId,
+        onUpdate,
+        allZones,
+        allowDealerHole: allowDealerHole === true,
+        focusZone: focusZone ?? null,
+      };
+      return;
+    }
     this.busy = true;
     void this.run(
       frame,
@@ -229,6 +256,19 @@ export class YoloZoneIdentity {
       focusZone ?? null,
     ).finally(() => {
       this.busy = false;
+      const next = this.pending;
+      this.pending = null;
+      if (next) {
+        this.tryInfer(
+          next.frame,
+          next.presentZones,
+          next.sessionId,
+          next.onUpdate,
+          next.allZones,
+          next.allowDealerHole,
+          next.focusZone,
+        );
+      }
     });
   }
 

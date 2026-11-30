@@ -25,8 +25,9 @@ export class MarkerDetector {
     zones: Array<{ zone: ZoneId; rect: Rect }>,
   ): { red: DetectionCandidate[]; blue: DetectionCandidate[] } {
     const playerZones = zones.filter((z) => z.zone.startsWith('PLAYER_'));
-    const red = this.detectColor(frame, null, 'RED', playerZones);
-    const blue = this.detectColor(frame, null, 'BLUE', playerZones);
+    // Fast path: looser thresholds — buttons must react in a few hundred ms
+    const red = this.detectColor(frame, null, 'RED', playerZones, true);
+    const blue = this.detectColor(frame, null, 'BLUE', playerZones, true);
     return { red, blue };
   }
 
@@ -35,6 +36,7 @@ export class MarkerDetector {
     calibration: CalibrationData | null,
     color: 'RED' | 'BLUE',
     zoneRects: Array<{ zone: ZoneId; rect: Rect }> | null,
+    fast = false,
   ): DetectionCandidate[] {
     const w = frame.width;
     const h = frame.height;
@@ -55,7 +57,7 @@ export class MarkerDetector {
               frame.data[i + 1],
               frame.data[i + 2],
             );
-            mask[y * w + x] = matchesMarker(hsv, color) ? 1 : 0;
+            mask[y * w + x] = matchesMarker(hsv, color, fast) ? 1 : 0;
           }
         }
       }
@@ -68,19 +70,22 @@ export class MarkerDetector {
             frame.data[i + 1],
             frame.data[i + 2],
           );
-          mask[y * w + x] = matchesMarker(hsv, color) ? 1 : 0;
+          mask[y * w + x] = matchesMarker(hsv, color, false) ? 1 : 0;
         }
       }
     }
 
     const comps = blobBoxes(mask, w, h);
     const out: DetectionCandidate[] = [];
+    const minArea = fast ? 35 : 80;
+    const arLo = fast ? 0.4 : 0.55;
+    const arHi = fast ? 2.4 : 1.8;
     for (const c of comps) {
-      if (c.area < 80 || c.area > (w * h) / 8) continue;
+      if (c.area < minArea || c.area > (w * h) / 8) continue;
       const bw = c.maxX - c.minX + 1;
       const bh = c.maxY - c.minY + 1;
       const ar = bw / (bh || 1);
-      if (ar < 0.55 || ar > 1.8) continue; // roughly circular / oval
+      if (ar < arLo || ar > arHi) continue; // roughly circular / oval
       const bbox: Rect = { x: c.minX, y: c.minY, w: bw, h: bh };
       const coid = centroid(bbox);
       let zone: ZoneId | null = null;
@@ -142,13 +147,19 @@ function rgbToHsv(r: number, g: number, b: number): { h: number; s: number; v: n
 function matchesMarker(
   hsv: { h: number; s: number; v: number },
   color: 'RED' | 'BLUE',
+  fast = false,
 ): boolean {
-  if (hsv.s < 0.35 || hsv.v < 0.25) return false;
+  const sMin = fast ? 0.22 : 0.35;
+  const vMin = fast ? 0.18 : 0.25;
+  if (hsv.s < sMin || hsv.v < vMin) return false;
   if (color === 'RED') {
-    return hsv.h <= 15 || hsv.h >= 345 || (hsv.h >= 0 && hsv.h <= 20);
+    // Wider red (phone LEDs / plastic tokens)
+    return fast
+      ? hsv.h <= 25 || hsv.h >= 335
+      : hsv.h <= 15 || hsv.h >= 345 || (hsv.h >= 0 && hsv.h <= 20);
   }
   // BLUE
-  return hsv.h >= 190 && hsv.h <= 250;
+  return fast ? hsv.h >= 175 && hsv.h <= 265 : hsv.h >= 190 && hsv.h <= 250;
 }
 
 function blobBoxes(mask: Uint8Array, w: number, h: number) {
