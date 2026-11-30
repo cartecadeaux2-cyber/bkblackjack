@@ -8,6 +8,8 @@ import {
   IdentificationStabilizer,
   canvasRectToImageData,
   extractRectifiedCard,
+  imageDataToJpegBase64,
+  imageSharpness,
   normalizeRect,
   type Point2D,
   type PresencePhase,
@@ -16,7 +18,6 @@ import {
 import { useSessionSocket } from '../hooks/useSessionSocket';
 import {
   analyzeZoneCrop,
-  buildCropPacket,
   clearVisionZone,
   cropDiffScore,
   fetchVisionStatus,
@@ -47,7 +48,10 @@ const ZONE_COLOR: Record<ZoneKey, string> = {
   PLAYER_3: '#c45c5c',
 };
 
-const STABILIZE_MS = 160;
+/** Debounce before ID burst — keep short for speed */
+const STABILIZE_MS = 60;
+const ID_SAMPLE_GAP_MS = 45;
+const ID_SAMPLES = 3;
 /** Extra card while still PRESENT */
 const REID_CHANGE_THR = 10;
 
@@ -75,21 +79,23 @@ export function CameraPage() {
   const presenceRef = useRef(
     new ZonePresenceTracker({
       borderInsetFrac: 0.12,
-      confirmFrames: 5,
-      clearFrames: 5,
+      confirmFrames: 3,
+      clearFrames: 4,
     }),
   );
-  const localRecRef = useRef(new LocalCardRecognizer(0.5));
-  const idStabRef = useRef(new IdentificationStabilizer(2, 0.5));
+  const localRecRef = useRef(new LocalCardRecognizer(0.58));
+  const idStabRef = useRef(new IdentificationStabilizer(2, 0.58, 0.9));
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const phaseRef = useRef<AppPhase>('SETUP');
   const idRequested = useRef<Partial<Record<ZoneKey, boolean>>>({});
   const lastIdLuma = useRef<Partial<Record<ZoneKey, Float32Array>>>({});
   const prevPresence = useRef<Partial<Record<ZoneKey, PresencePhase>>>({});
   const debounceTimer = useRef<Partial<Record<ZoneKey, number>>>({});
-  const abortRef = useRef<Partial<Record<ZoneKey, AbortController>>>({});
   const inFlight = useRef<Partial<Record<ZoneKey, number>>>({});
-  const globalInFlight = useRef(false);
+  const busyZone = useRef<Partial<Record<ZoneKey, boolean>>>({});
+  const identifyRef = useRef<(z: ZoneKey, reason: string) => Promise<void>>(
+    async () => undefined,
+  );
   const quotaRef = useRef(false);
   const rafRef = useRef(0);
   const lastTapAt = useRef(0);
@@ -308,12 +314,14 @@ export function CameraPage() {
       const canvas = canvasRef.current;
       const rect = zonesRef.current[zone];
       if (!canvas || !rect) return;
-      if (globalInFlight.current) return;
+      // Per-zone lock — other zones keep running independently
+      if (busyZone.current[zone]) return;
 
-      const seq = (inFlight.current[zone] ?? 0) + 1;
+      const seq = Date.now();
+      busyZone.current[zone] = true;
       inFlight.current[zone] = seq;
-      globalInFlight.current = true;
       idRequested.current[zone] = true;
+      idStabRef.current.reset(zone);
       setAnalyzing(zone);
       setZoneUi((p) => ({
         ...p,
@@ -327,53 +335,67 @@ export function CameraPage() {
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
       try {
-        // --- LOCAL FIRST (2–3 samples) — never invent ---
         let committedCode: string | null = null;
         let committedConf = 0;
-        let lastLocalLabel = 'IDENTITY_UNKNOWN';
+        let bestCardImg: ImageData | null = null;
+        let bestSharp = -1;
 
-        for (let sample = 0; sample < 3; sample++) {
+        // Burst of quick captures (~150ms total) — vote, never invent
+        for (let sample = 0; sample < ID_SAMPLES; sample++) {
           if (inFlight.current[zone] !== seq) return;
+          // Fresh frame from live canvas
           const zoneImg = canvasRectToImageData(canvas, rect);
           const cardImg = extractRectifiedCard(zoneImg);
+          const sharp = imageSharpness(cardImg);
+          if (sharp > bestSharp) {
+            bestSharp = sharp;
+            bestCardImg = cardImg;
+          }
           const local = localRecRef.current.recognize(cardImg);
-
           if (local.status === 'identified' && local.code) {
-            lastLocalLabel = local.code;
-            const stab = idStabRef.current.push(zone, local);
+            const stab = idStabRef.current.push(zone, local, sharp);
             if (stab.committed && stab.code) {
               committedCode = stab.code;
               committedConf = stab.confidence;
               break;
             }
           }
-          if (sample < 2) await sleep(80);
+          if (sample < ID_SAMPLES - 1) await sleep(ID_SAMPLE_GAP_MS);
         }
 
-        // --- Gemini fallback only if local failed AND provider available ---
+        if (!committedCode) {
+          const fin = idStabRef.current.finalize(zone);
+          if (fin.committed && fin.code) {
+            committedCode = fin.code;
+            committedConf = fin.confidence;
+          }
+        }
+
+        // Gemini fallback on CARD CROP only (not full zone), if local unclear
         let alreadyInjected = false;
-        if (!committedCode && !quotaRef.current && geminiOk) {
+        if (!committedCode && !quotaRef.current && geminiOk && bestCardImg) {
           try {
-            const packet = buildCropPacket(canvas, rect);
-            const out = await analyzeZoneCrop(
-              sessionId.toUpperCase(),
-              zone,
-              packet.base64,
-              'image/jpeg',
-            );
-            const c0 = out.result.cards[0];
-            if (c0?.code) {
-              committedCode = c0.code;
-              committedConf = c0.confidence || out.result.confidence || 0.7;
+            const b64 = imageDataToJpegBase64(bestCardImg, 0.93);
+            if (b64) {
+              const out = await analyzeZoneCrop(
+                sessionId.toUpperCase(),
+                zone,
+                b64,
+                'image/jpeg',
+              );
+              const c0 = out.result.cards[0];
+              if (c0?.code && (c0.confidence || out.result.confidence) >= 0.7) {
+                committedCode = c0.code;
+                committedConf = c0.confidence || out.result.confidence || 0.7;
+              }
+              alreadyInjected = Boolean(out.injectResults?.some((i) => i.ok));
             }
-            alreadyInjected = Boolean(out.injectResults?.some((i) => i.ok));
           } catch (e) {
             const msg = String((e as Error).message || e);
             if (/429|QUOTA|503/i.test(msg)) {
               quotaRef.current = true;
               setGeminiOk(false);
             }
-            // Game continues with local / UNKNOWN — never crash
           }
         }
 
@@ -381,7 +403,11 @@ export function CameraPage() {
         lastIdLuma.current[zone] = luma;
 
         if (committedCode) {
-          const pretty = committedCode.replace(/S$/, '♠').replace(/H$/, '♥').replace(/D$/, '♦').replace(/C$/, '♣');
+          const pretty = committedCode
+            .replace(/S$/, '♠')
+            .replace(/H$/, '♥')
+            .replace(/D$/, '♦')
+            .replace(/C$/, '♣');
           setZoneUi((p) => ({
             ...p,
             [zone]: {
@@ -425,20 +451,38 @@ export function CameraPage() {
             [zone]: {
               phase: 'PRESENT',
               label: 'CARD PRESENT',
-              cards: lastLocalLabel === 'IDENTITY_UNKNOWN' ? 'IDENTITY_UNKNOWN' : lastLocalLabel,
+              cards: 'IDENTITY_UNKNOWN',
             },
           }));
-          idRequested.current[zone] = false; // allow retry on visual change
-          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT — identité en attente`);
+          idRequested.current[zone] = false;
+          // One quick retry if still present (~220ms)
+          window.setTimeout(() => {
+            if (
+              phaseRef.current === 'GAME_RUNNING' &&
+              prevPresence.current[zone] === 'PRESENT' &&
+              !busyZone.current[zone] &&
+              !idRequested.current[zone]
+            ) {
+              void identifyRef.current(zone, 'retry');
+            }
+          }, 220);
+          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT — recapture…`);
         }
       } finally {
-        globalInFlight.current = false;
-        if (inFlight.current[zone] === seq) setAnalyzing(null);
+        if (inFlight.current[zone] === seq) {
+          inFlight.current[zone] = 0;
+          busyZone.current[zone] = false;
+          setAnalyzing((a) => (a === zone ? null : a));
+        }
       }
       void reason;
     },
     [sessionId, geminiOk],
   );
+
+  useEffect(() => {
+    identifyRef.current = identifyZone;
+  }, [identifyZone]);
 
   const scheduleIdentify = useCallback(
     (zone: ZoneKey, reason: string) => {
@@ -457,9 +501,9 @@ export function CameraPage() {
     async (zone: ZoneKey) => {
       idRequested.current[zone] = false;
       lastIdLuma.current[zone] = undefined;
+      busyZone.current[zone] = false;
       const t = debounceTimer.current[zone];
       if (t) window.clearTimeout(t);
-      abortRef.current[zone]?.abort();
       idStabRef.current.clearCommitted(zone);
       setZoneUi((p) => ({
         ...p,

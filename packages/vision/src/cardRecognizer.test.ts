@@ -7,7 +7,7 @@ import {
 
 describe('IdentificationStabilizer', () => {
   it('commits after two matching readings', () => {
-    const s = new IdentificationStabilizer(2, 0.5);
+    const s = new IdentificationStabilizer(2, 0.58);
     const r: CardIdResult = {
       rank: 'Q',
       suit: 'DIAMONDS',
@@ -16,14 +16,14 @@ describe('IdentificationStabilizer', () => {
       provider: 'local',
       status: 'identified',
     };
-    expect(s.push('PLAYER_1', r).committed).toBe(false);
-    const second = s.push('PLAYER_1', r);
+    expect(s.push('PLAYER_1', r, 1).committed).toBe(false);
+    const second = s.push('PLAYER_1', r, 1);
     expect(second.committed).toBe(true);
     expect(second.code).toBe('QD');
   });
 
   it('does not invent from unknown', () => {
-    const s = new IdentificationStabilizer(2, 0.5);
+    const s = new IdentificationStabilizer(2, 0.58);
     const out = s.push('PLAYER_1', {
       rank: null,
       suit: null,

@@ -276,14 +276,19 @@ function resizeRgba(img: ImageData, tw: number, th: number): ImageData {
   return out;
 }
 
-/** Majority vote over recent readings — never invent. */
+/** Weighted multi-frame vote — never invent; reject ambiguous splits. */
 export class IdentificationStabilizer {
-  private votes = new Map<string, Array<{ code: string; confidence: number }>>();
+  private votes = new Map<
+    string,
+    Array<{ code: string; confidence: number; sharp: number }>
+  >();
   private committed = new Map<string, string>();
 
   constructor(
     private needHits = 2,
-    private minConfidence = 0.52,
+    private minConfidence = 0.58,
+    /** Instant accept only above this */
+    private instantConfidence = 0.9,
   ) {}
 
   reset(zone?: string): void {
@@ -297,11 +302,12 @@ export class IdentificationStabilizer {
   }
 
   /**
-   * Push one reading. Returns committed code when stable, else null.
+   * Push one reading. Returns committed code when stable & unambiguous.
    */
   push(
     zone: string,
     result: CardIdResult,
+    sharpness = 1,
   ): { committed: boolean; code: string | null; confidence: number } {
     if (result.status !== 'identified' || !result.code) {
       return { committed: false, code: null, confidence: result.confidence };
@@ -316,33 +322,53 @@ export class IdentificationStabilizer {
     }
 
     const list = this.votes.get(zone) ?? [];
-    list.push({ code: result.code, confidence: result.confidence });
-    if (list.length > 5) list.shift();
+    list.push({
+      code: result.code,
+      confidence: result.confidence,
+      sharp: sharpness,
+    });
+    if (list.length > 6) list.shift();
     this.votes.set(zone, list);
 
-    const counts = new Map<string, { n: number; conf: number }>();
+    // Weighted score: confidence * (0.7 + 0.3 * normalized sharpness)
+    const scores = new Map<string, { score: number; n: number; conf: number }>();
+    let maxSharp = 0.001;
+    for (const v of list) maxSharp = Math.max(maxSharp, v.sharp);
     for (const v of list) {
-      const cur = counts.get(v.code) ?? { n: 0, conf: 0 };
+      const w = v.confidence * (0.7 + 0.3 * (v.sharp / maxSharp));
+      const cur = scores.get(v.code) ?? { score: 0, n: 0, conf: 0 };
+      cur.score += w;
       cur.n += 1;
       cur.conf = Math.max(cur.conf, v.confidence);
-      counts.set(v.code, cur);
+      scores.set(v.code, cur);
     }
 
-    let best: { code: string; n: number; conf: number } | null = null;
-    for (const [code, v] of counts) {
-      if (!best || v.n > best.n || (v.n === best.n && v.conf > best.conf)) {
-        best = { code, n: v.n, conf: v.conf };
-      }
+    const ranked = [...scores.entries()].sort((a, b) => b[1].score - a[1].score);
+    const best = ranked[0];
+    const second = ranked[1];
+
+    if (!best) {
+      return { committed: false, code: null, confidence: result.confidence };
     }
 
-    if (best && best.n >= this.needHits) {
-      this.committed.set(zone, best.code);
+    // Ambiguous: two different cards with close weighted scores → wait
+    if (
+      second &&
+      best[0] !== second[0] &&
+      second[1].score > best[1].score * 0.72 &&
+      best[1].n < 3
+    ) {
+      return { committed: false, code: null, confidence: best[1].conf };
+    }
+
+    if (best[1].n >= this.needHits && best[1].conf >= this.minConfidence) {
+      this.committed.set(zone, best[0]);
       this.votes.set(zone, []);
-      return { committed: true, code: best.code, confidence: best.conf };
+      return { committed: true, code: best[0], confidence: best[1].conf };
     }
 
-    // Single very high confidence reading can commit immediately
-    if (result.confidence >= 0.88) {
+    // Single very high-confidence + sharp reading
+    if (result.confidence >= this.instantConfidence && sharpness >= maxSharp * 0.85) {
       this.committed.set(zone, result.code);
       this.votes.set(zone, []);
       return { committed: true, code: result.code, confidence: result.confidence };
@@ -351,8 +377,80 @@ export class IdentificationStabilizer {
     return { committed: false, code: null, confidence: result.confidence };
   }
 
+  /** Finalize best vote after burst of samples (may still return null if unclear). */
+  finalize(zone: string): { committed: boolean; code: string | null; confidence: number } {
+    const already = this.committed.get(zone);
+    if (already) return { committed: true, code: already, confidence: 1 };
+
+    const list = this.votes.get(zone) ?? [];
+    if (!list.length) return { committed: false, code: null, confidence: 0 };
+
+    const scores = new Map<string, { score: number; n: number; conf: number }>();
+    for (const v of list) {
+      const cur = scores.get(v.code) ?? { score: 0, n: 0, conf: 0 };
+      cur.score += v.confidence * (0.7 + 0.3 * Math.min(1, v.sharp));
+      cur.n += 1;
+      cur.conf = Math.max(cur.conf, v.confidence);
+      scores.set(v.code, cur);
+    }
+    const ranked = [...scores.entries()].sort((a, b) => b[1].score - a[1].score);
+    const best = ranked[0];
+    const second = ranked[1];
+    if (!best || best[1].conf < this.minConfidence) {
+      return { committed: false, code: null, confidence: best?.[1].conf ?? 0 };
+    }
+    if (second && second[1].score > best[1].score * 0.75 && best[1].n < 2) {
+      return { committed: false, code: null, confidence: best[1].conf };
+    }
+    if (best[1].n >= 2 || best[1].conf >= this.instantConfidence) {
+      this.committed.set(zone, best[0]);
+      this.votes.set(zone, []);
+      return { committed: true, code: best[0], confidence: best[1].conf };
+    }
+    return { committed: false, code: null, confidence: best[1].conf };
+  }
+
   clearCommitted(zone: string): void {
     this.committed.delete(zone);
     this.votes.delete(zone);
   }
+}
+
+/** Laplacian-ish sharpness proxy (higher = sharper). */
+export function imageSharpness(img: ImageData): number {
+  const { data, width: w, height: h } = img;
+  let sum = 0;
+  let n = 0;
+  const step = Math.max(1, Math.floor(Math.min(w, h) / 48));
+  for (let y = step; y < h - step; y += step) {
+    for (let x = step; x < w - step; x += step) {
+      const i = (y * w + x) * 4;
+      const L = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const iL = ((y * w + (x - step)) * 4);
+      const iR = ((y * w + (x + step)) * 4);
+      const iU = (((y - step) * w + x) * 4);
+      const iD = (((y + step) * w + x) * 4);
+      const lL = 0.299 * data[iL] + 0.587 * data[iL + 1] + 0.114 * data[iL + 2];
+      const lR = 0.299 * data[iR] + 0.587 * data[iR + 1] + 0.114 * data[iR + 2];
+      const lU = 0.299 * data[iU] + 0.587 * data[iU + 1] + 0.114 * data[iU + 2];
+      const lD = 0.299 * data[iD] + 0.587 * data[iD + 1] + 0.114 * data[iD + 2];
+      const lap = Math.abs(4 * L - lL - lR - lU - lD);
+      sum += lap;
+      n++;
+    }
+  }
+  return n ? sum / n : 0;
+}
+
+/** Encode ImageData to JPEG base64 for optional Gemini card-crop fallback. */
+export function imageDataToJpegBase64(img: ImageData, quality = 0.92): string | null {
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = img.width;
+  c.height = img.height;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  ctx.putImageData(img, 0, 0);
+  const dataUrl = c.toDataURL('image/jpeg', quality);
+  return dataUrl.replace(/^data:image\/jpeg;base64,/, '');
 }
