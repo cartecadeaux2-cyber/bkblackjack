@@ -87,6 +87,15 @@ export function CameraPage() {
     if (videoRef.current) {
       videoRef.current.srcObject = stream;
       await videoRef.current.play();
+      // Wait for real dimensions then set wrap ratio (no stretch)
+      const v = videoRef.current;
+      const applyRatio = () => {
+        const wrap = v.parentElement;
+        if (!wrap || !v.videoWidth) return;
+        wrap.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`;
+      };
+      if (v.videoWidth) applyRatio();
+      else v.onloadedmetadata = applyRatio;
     }
     setRunning(true);
     setDiag('Caméra OK — définis BANQUE puis P1 P2 P3');
@@ -158,10 +167,16 @@ export function CameraPage() {
       rafRef.current = requestAnimationFrame(loop);
       if (video.readyState < 2) return;
 
-      const targetW = 480;
-      const scale = targetW / video.videoWidth;
-      const w = targetW;
-      const h = Math.round(video.videoHeight * scale);
+      if (!video.videoWidth) return;
+      // Native aspect, ~480 on the long side — never squash
+      const longSide = 480;
+      const landscape = video.videoWidth >= video.videoHeight;
+      const w = landscape
+        ? longSide
+        : Math.round((video.videoWidth / video.videoHeight) * longSide);
+      const h = landscape
+        ? Math.round((video.videoHeight / video.videoWidth) * longSide)
+        : longSide;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -264,17 +279,16 @@ export function CameraPage() {
     return () => cancelAnimationFrame(rafRef.current);
   }, [running, locked, firstTap, previewCorner, currentZone, emitCard, emitMarker, emitMetrics]);
 
+  /** Map screen tap → canvas pixels (wrap ratio = camera ratio → linear map). */
   function canvasPointFromClient(
     el: HTMLCanvasElement,
     clientX: number,
     clientY: number,
   ): Point2D {
     const rect = el.getBoundingClientRect();
-    const w = el.width || 1;
-    const h = el.height || 1;
     return {
-      x: ((clientX - rect.left) / Math.max(1, rect.width)) * w,
-      y: ((clientY - rect.top) / Math.max(1, rect.height)) * h,
+      x: ((clientX - rect.left) / Math.max(1, rect.width)) * (el.width || 1),
+      y: ((clientY - rect.top) / Math.max(1, rect.height)) * (el.height || 1),
     };
   }
 
