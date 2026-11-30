@@ -35,6 +35,7 @@ export function CameraPage() {
   const pipelineRef = useRef<VisionPipeline | null>(null);
   const rafRef = useRef<number>(0);
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
+  const lastTapAt = useRef(0);
 
   const [running, setRunning] = useState(false);
   const [metrics, setMetrics] = useState({ fps: 0, latencyMs: 0, detections: 0, tracks: 0 });
@@ -263,51 +264,80 @@ export function CameraPage() {
     return () => cancelAnimationFrame(rafRef.current);
   }, [running, locked, firstTap, previewCorner, currentZone, emitCard, emitMarker, emitMetrics]);
 
-  function canvasPoint(e: React.PointerEvent<HTMLCanvasElement>): Point2D {
-    const rect = e.currentTarget.getBoundingClientRect();
+  function canvasPointFromClient(
+    el: HTMLCanvasElement,
+    clientX: number,
+    clientY: number,
+  ): Point2D {
+    const rect = el.getBoundingClientRect();
+    const w = el.width || 1;
+    const h = el.height || 1;
     return {
-      x: ((e.clientX - rect.left) / rect.width) * e.currentTarget.width,
-      y: ((e.clientY - rect.top) / rect.height) * e.currentTarget.height,
+      x: ((clientX - rect.left) / Math.max(1, rect.width)) * w,
+      y: ((clientY - rect.top) / Math.max(1, rect.height)) * h,
     };
   }
 
-  function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (locked || !currentZone) return;
-    e.preventDefault();
-    const p = canvasPoint(e);
+  function registerTap(el: HTMLCanvasElement, clientX: number, clientY: number) {
+    const now = Date.now();
+    if (now - lastTapAt.current < 280) return;
+    lastTapAt.current = now;
+    if (locked) return;
+    if (!currentZone) {
+      setDiag('4 zones prêtes — appuie sur VERROUILLER en bas');
+      return;
+    }
+    const p = canvasPointFromClient(el, clientX, clientY);
     if (tapPhase === 'TL') {
       setFirstTap(p);
       setPreviewCorner(p);
       setTapPhase('BR');
       setDiag(`${ZONE_LABEL[currentZone]} : maintenant coin BAS-DROIT`);
-    } else if (firstTap) {
-      const rect = normalizeRect(firstTap, p);
-      if (rect.w < 20 || rect.h < 20) {
-        setDiag('Zone trop petite — recommence (haut-gauche)');
-        setFirstTap(null);
-        setPreviewCorner(null);
-        setTapPhase('TL');
-        return;
-      }
-      setZones((prev) => ({ ...prev, [currentZone]: rect }));
+      return;
+    }
+    if (!firstTap) {
+      setTapPhase('TL');
+      return;
+    }
+    const rect = normalizeRect(firstTap, p);
+    if (rect.w < 16 || rect.h < 16) {
+      setDiag('Zone trop petite — recommence (haut-gauche)');
       setFirstTap(null);
       setPreviewCorner(null);
       setTapPhase('TL');
-      if (stepIndex < ZONE_ORDER.length - 1) {
-        setStepIndex((i) => i + 1);
-        setDiag(
-          `${ZONE_LABEL[currentZone]} OK → ${ZONE_LABEL[ZONE_ORDER[stepIndex + 1]]} : coin HAUT-GAUCHE`,
-        );
-      } else {
-        setStepIndex(ZONE_ORDER.length);
-        setDiag('4 zones prêtes — appuie sur VERROUILLER');
-      }
+      return;
     }
+    setZones((prev) => ({ ...prev, [currentZone]: rect }));
+    setFirstTap(null);
+    setPreviewCorner(null);
+    setTapPhase('TL');
+    if (stepIndex < ZONE_ORDER.length - 1) {
+      const next = ZONE_ORDER[stepIndex + 1];
+      setStepIndex((i) => i + 1);
+      setDiag(`${ZONE_LABEL[currentZone]} OK → ${ZONE_LABEL[next]} : coin HAUT-GAUCHE`);
+    } else {
+      setStepIndex(ZONE_ORDER.length);
+      setDiag('4 zones prêtes — appuie sur VERROUILLER');
+    }
+  }
+
+  function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    registerTap(e.currentTarget, e.clientX, e.clientY);
   }
 
   function onPointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
     if (locked || tapPhase !== 'BR' || !firstTap) return;
-    setPreviewCorner(canvasPoint(e));
+    setPreviewCorner(canvasPointFromClient(e.currentTarget, e.clientX, e.clientY));
+  }
+
+  function onTouchStart(e: React.TouchEvent<HTMLCanvasElement>) {
+    if (e.touches.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const t = e.touches[0];
+    registerTap(e.currentTarget, t.clientX, t.clientY);
   }
 
   function undoLast() {
@@ -355,7 +385,21 @@ export function CameraPage() {
           className="overlay"
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
-          style={{ touchAction: 'none' }}
+          onPointerUp={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.preventDefault();
+            registerTap(e.currentTarget, e.clientX, e.clientY);
+          }}
+          onTouchStart={onTouchStart}
+          onTouchMove={(e) => {
+            if (locked || tapPhase !== 'BR' || !firstTap || e.touches.length === 0) return;
+            e.preventDefault();
+            const t = e.touches[0];
+            setPreviewCorner(
+              canvasPointFromClient(e.currentTarget, t.clientX, t.clientY),
+            );
+          }}
+          style={{ touchAction: 'none', pointerEvents: 'auto' }}
         />
       </div>
 
