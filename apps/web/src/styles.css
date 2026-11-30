@@ -385,6 +385,92 @@ a {
   cursor: crosshair;
 }
 
+.presence-board {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0.5rem;
+}
+
+.presence-card {
+  padding: 0.55rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid rgba(232, 240, 234, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.presence-card.present {
+  border-color: rgba(61, 155, 110, 0.55);
+  background: rgba(61, 155, 110, 0.18);
+}
+
+.presence-card.absent {
+  border-color: rgba(232, 240, 234, 0.1);
+}
+
+.presence-title {
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.presence-state {
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.presence-card.present .presence-state {
+  color: var(--ok);
+}
+
+.presence-meta {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  margin-top: 0.15rem;
+}
+
+.crop-preview-row {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+}
+
+.crop-label {
+  font-size: 0.7rem;
+  color: var(--muted);
+  margin-bottom: 0.25rem;
+}
+
+.crop-preview {
+  display: block;
+  width: 160px;
+  max-width: 40vw;
+  border-radius: 8px;
+  border: 1px solid rgba(232, 240, 234, 0.2);
+  background: #000;
+}
+
+.diag-mini {
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.diag-mini strong {
+  color: var(--text);
+}
+
+.diag-mini strong.ok {
+  color: var(--ok);
+}
+
+.diag-mini strong.bad {
+  color: #c45c5c;
+}
+
 .diag-panel {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

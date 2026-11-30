@@ -3,10 +3,9 @@
 ## Pipeline (réel, pas une démo string-matching)
 
 1. **Calibration** — 4 coins → homographie 3×3 → plan table virtuel + ROI P1/P2/P3/DEALER/BET  
-2. **CardDetector** — baseline table vide + score de zone (présence). Canvas process **opacity:0** (jamais `display:none` — sinon frames noires mobile).  
-2b. **YOLO** — YOLOv8n playing-cards ONNX (`/models/playing-cards.onnx`) via onnxruntime-web.  
-   **Critique :** le modèle détecte les *index* de cartes → inference sur **chaque ROI zone** letterboxée en 320² (pas le frame table entier). Conf ≈ 0.12.  
-   Panel diagnostic : CAMERA / FRAME / YOLO / DETECTIONS + logs `frame → preprocess → infer → hits → zone`.  
+2. **ZonePresenceTracker (prioritaire)** — baseline RGB vide au VERROUILLER → score MAD/edges chaque frame → machine d’état ABSENT→CANDIDATE→PRESENT→REMOVING (3–4 frames). **Indépendant de YOLO.**  
+2b. **YOLO (identification seulement)** — après PRESENT, crop zone → labels rang/couleur si possible ; sinon PRÉSENTE + NEEDS_CONFIRMATION.  
+2c. Zones persistées localStorage ; bouton **TEST CARTE** force le focus P1. Canvas process opacity:0 (pas display:none).  
 3. **ObjectTracker** — association IoU, identité persistante, MOVING → CANDIDATE → CONFIRMED  
 4. **CardClassifier** — warp bilinéaire du crop → détection face-down → NCC vs banque de templates rang/couleur  
 5. **MarkerDetector** — seuils HSV rouge/bleu → blobs circulaires → zone joueur → event one-shot + cooldown serveur  

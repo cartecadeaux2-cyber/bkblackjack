@@ -6,6 +6,7 @@ export {
   zoneForPoint,
   zoneForRect,
 } from './cardDetector.js';
+export * from './zonePresence.js';
 export * from './markerDetector.js';
 export * from './classifier.js';
 export * from './tracker.js';
