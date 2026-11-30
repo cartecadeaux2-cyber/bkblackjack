@@ -430,6 +430,18 @@ a {
   margin-top: 0.15rem;
 }
 
+.crops-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0.5rem;
+}
+
+@media (min-width: 700px) {
+  .crops-grid {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
+
 .crop-preview-row {
   display: flex;
   gap: 0.75rem;

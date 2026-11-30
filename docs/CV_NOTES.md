@@ -3,9 +3,10 @@
 ## Pipeline (réel, pas une démo string-matching)
 
 1. **Calibration** — 4 coins → homographie 3×3 → plan table virtuel + ROI P1/P2/P3/DEALER/BET  
-2. **ZonePresenceTracker (prioritaire)** — baseline RGB vide au VERROUILLER → score MAD/edges chaque frame → machine d’état ABSENT→CANDIDATE→PRESENT→REMOVING (3–4 frames). **Indépendant de YOLO.**  
-2b. **YOLO (identification seulement)** — après PRESENT, crop zone → labels rang/couleur si possible ; sinon PRÉSENTE + NEEDS_CONFIRMATION.  
-2c. Zones persistées localStorage ; bouton **TEST CARTE** force le focus P1. Canvas process opacity:0 (pas display:none).  
+2. **Change detection locale** (`ZonePresenceTracker`) — 30 FPS, **0 appel API** si rien ne change.  
+2b. **Vision AI serveur** (`VISION_PROVIDER=gemini|openai|local`) — crop zone → Gemini/OpenAI → JSON schema → `CardTracker` (2 lectures stables) → `CARD_ADDED`/`CARD_REMOVED` → BlackjackEngine.  
+2c. Clés **uniquement serveur** (`GEMINI_API_KEY`). YOLO n’est plus la source de vérité.  
+2d. UI : 4 crops live + panel VISION + DEBUG JSON.  
 3. **ObjectTracker** — association IoU, identité persistante, MOVING → CANDIDATE → CONFIRMED  
 4. **CardClassifier** — warp bilinéaire du crop → détection face-down → NCC vs banque de templates rang/couleur  
 5. **MarkerDetector** — seuils HSV rouge/bleu → blobs circulaires → zone joueur → event one-shot + cooldown serveur  

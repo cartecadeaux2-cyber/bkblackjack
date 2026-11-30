@@ -14,10 +14,17 @@ import {
 } from '@bk/shared';
 import { SessionStore } from './sessionStore.js';
 import { EventProcessor } from './eventProcessor.js';
+import { visionService } from './vision/visionService.js';
+import type { VisionAnalyzeRequest, VisionZoneKey } from './vision/types.js';
 
 const PORT = Number(process.env.PORT || 8787);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const visionStatus = visionService.status();
+console.log(
+  `[bkblackjack] Vision provider=${visionStatus.provider} model=${visionStatus.model} ready=${visionStatus.ready} geminiKey=${visionStatus.hasGeminiKey} openaiKey=${visionStatus.hasOpenAIKey}`,
+);
 
 function resolveWebDist(): string | null {
   const candidates = [
@@ -39,7 +46,7 @@ const WEB_DIST = resolveWebDist();
 
 const app = express();
 app.use(cors({ origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',') }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 const store = new SessionStore();
 const processor = new EventProcessor(store);
@@ -70,7 +77,20 @@ function resolvePublicWebUrl(req: express.Request): string {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'bkblackjack', ts: Date.now() });
+  res.json({ ok: true, service: 'bkblackjack', ts: Date.now(), vision: visionService.status() });
+});
+
+app.get('/api/vision/status', (_req, res) => {
+  res.json(visionService.status());
+});
+
+app.get('/api/vision/state/:sessionId', (req, res) => {
+  res.json(visionService.getSessionState(req.params.sessionId));
+});
+
+app.post('/api/vision/reset/:sessionId', (req, res) => {
+  visionService.resetSession(req.params.sessionId);
+  res.json({ ok: true });
 });
 
 app.post('/api/sessions', (req, res) => {
@@ -114,6 +134,74 @@ const io = new Server(server, {
 function room(sessionId: string) {
   return `session:${sessionId.toUpperCase()}`;
 }
+
+/**
+ * Analyze one zone crop with Vision AI (Gemini/OpenAI).
+ * Client must only call when local change detection fires — not every frame.
+ */
+app.post('/api/vision/analyze', async (req, res) => {
+  try {
+    const body = req.body as VisionAnalyzeRequest;
+    if (!body?.sessionId || !body?.zone || !body?.imageBase64) {
+      res.status(400).json({ error: 'sessionId, zone, imageBase64 required' });
+      return;
+    }
+    const zone = body.zone as VisionZoneKey;
+    if (!['DEALER', 'PLAYER_1', 'PLAYER_2', 'PLAYER_3'].includes(zone)) {
+      res.status(400).json({ error: 'invalid zone' });
+      return;
+    }
+
+    const out = await visionService.analyze({
+      sessionId: body.sessionId,
+      zone,
+      imageBase64: body.imageBase64,
+      mimeType: body.mimeType || 'image/jpeg',
+    });
+
+    const session = store.get(body.sessionId);
+    if (session && out.events.length) {
+      for (const ev of out.events) {
+        if (ev.type === 'CARD_ADDED') {
+          const result = session.engine.receiveCard(ev.zone, {
+            rank: ev.card.rank,
+            suit: ev.card.suit,
+          });
+          store.logEvent(session.id, 'VISION_CARD_ADDED', { ...ev, engine: result });
+        } else if (ev.type === 'CARD_REMOVED') {
+          store.logEvent(session.id, 'VISION_CARD_REMOVED', ev);
+        }
+      }
+      store.persistState(session);
+      io.to(room(session.id)).emit('GAME_STATE', {
+        eventId: createEventId(),
+        timestamp: Date.now(),
+        sessionId: session.id,
+        type: 'GAME_STATE',
+        state: session.engine.getState(),
+      });
+    }
+
+    const sid = body.sessionId.toUpperCase();
+    io.to(room(sid)).emit('VISION_STATE', {
+      eventId: createEventId(),
+      timestamp: Date.now(),
+      type: 'VISION_STATE',
+      ...out.state,
+      sessionId: sid,
+      lastResult: out.result,
+      events: out.events,
+      skipped: out.skipped,
+      reason: out.reason,
+    });
+
+    res.json(out);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[vision/analyze]', message);
+    res.status(502).json({ error: message });
+  }
+});
 
 function broadcastState(sessionId: string) {
   const session = store.get(sessionId);
