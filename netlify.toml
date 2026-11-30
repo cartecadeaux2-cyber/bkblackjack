@@ -1,13 +1,7 @@
 [build]
   base = "."
-  command = "npm install && npm run build -w @bk/web"
+  command = "npm install && npm run build:web"
   publish = "apps/web/dist"
-
-[[redirects]]
-  from = "/api/*"
-  to = "https://REPLACE_RENDER_URL/api/:splat"
-  status = 200
-  force = true
 
 [[redirects]]
   from = "/*"

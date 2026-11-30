@@ -11,9 +11,10 @@
     "dev:web": "npm run dev -w @bk/web",
     "dev:server": "npm run dev -w @bk/server",
     "dev:all": "npm run dev:web",
-    "build": "npm run build -w @bk/shared && npm run build -w @bk/engine && npm run build -w @bk/vision && npm run build -w @bk/web && npm run build -w @bk/server",
-    "test": "npm run test -w @bk/engine && npm run test -w @bk/shared && npm run test -w @bk/vision",
-    "test:engine": "npm run test -w @bk/engine",
+    "build:web": "npm run build --workspace=@bk/web",
+    "build": "npm run build --workspace=@bk/shared && npm run build --workspace=@bk/engine && npm run build --workspace=@bk/vision && npm run build --workspace=@bk/web && npm run build --workspace=@bk/server",
+    "test": "npm run test --workspace=@bk/engine && npm run test --workspace=@bk/shared && npm run test --workspace=@bk/vision",
+    "test:engine": "npm run test --workspace=@bk/engine",
     "lint": "npm run lint -w @bk/web --if-present"
   },
   "engines": {

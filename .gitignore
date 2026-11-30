@@ -11,3 +11,6 @@ apps/server/dist
 packages/*/dist
 .vite
 coverage
+
+# Local Netlify folder
+.netlify

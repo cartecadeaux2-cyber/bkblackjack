@@ -3,15 +3,25 @@ services:
     name: bkblackjack-api
     runtime: node
     plan: free
-    buildCommand: npm install
-    startCommand: npm run start -w @bk/server
+    region: frankfurt
+    buildCommand: npm install && npm run build:web
+    startCommand: npm run start --workspace=@bk/server
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
         value: "20"
+      - key: VITE_API_URL
+        value: ""
+      - key: VITE_WS_URL
+        value: ""
+      - key: VITE_PUBLIC_WEB_URL
+        value: https://bkblackjack-api.onrender.com
       - key: FRONTEND_ORIGIN
-        sync: false
+        value: https://bkblackjack-api.onrender.com
       - key: PUBLIC_WEB_URL
-        sync: false
+        value: https://bkblackjack-api.onrender.com
       - key: DATA_DIR
-        value: /opt/render/project/src/data
+        value: ./data
+      - key: WEB_DIST
+        value: ./apps/web/dist
+

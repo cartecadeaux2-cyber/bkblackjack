@@ -1,0 +1,1 @@
+{"site_id":"49230fb2-2345-4d8f-b7de-a1bd328fd81e","body":{"repo":{"provider":"github","id":0,"repo":"cartecadeaux2-cyber/bkblackjack","repo_path":"cartecadeaux2-cyber/bkblackjack","private":false,"branch":"master","cmd":"npm install && npm run build:web","dir":"apps/web/dist"}}}

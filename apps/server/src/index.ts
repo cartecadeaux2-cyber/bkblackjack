@@ -1,6 +1,9 @@
 import express from 'express';
 import cors from 'cors';
 import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import {
   createEventId,
@@ -14,6 +17,10 @@ import { EventProcessor } from './eventProcessor.js';
 
 const PORT = Number(process.env.PORT || 8787);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIST =
+  process.env.WEB_DIST ||
+  path.resolve(__dirname, '../../../apps/web/dist');
 
 const app = express();
 app.use(cors({ origin: FRONTEND_ORIGIN === '*' ? true : FRONTEND_ORIGIN.split(',') }));
@@ -317,6 +324,19 @@ io.on('connection', (socket) => {
     }
   });
 });
+
+// Serve SPA when web dist is present (Render all-in-one free deploy).
+if (fs.existsSync(WEB_DIST)) {
+  app.use(express.static(WEB_DIST));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
+      next();
+      return;
+    }
+    res.sendFile(path.join(WEB_DIST, 'index.html'));
+  });
+  console.log(`[bkblackjack] Serving UI from ${WEB_DIST}`);
+}
 
 server.listen(PORT, () => {
   console.log(`[bkblackjack] API + Socket.IO on :${PORT}`);
