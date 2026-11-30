@@ -15,6 +15,7 @@ export function useSessionSocket(sessionId: string | null, role: 'DEALER' | 'CAM
   }>({ connected: false });
   const [lastError, setLastError] = useState<string | null>(null);
   const [needsCardConfirm, setNeedsCardConfirm] = useState<unknown>(null);
+  const [lastPipeline, setLastPipeline] = useState<string | null>(null);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -30,15 +31,34 @@ export function useSessionSocket(sessionId: string | null, role: 'DEALER' | 'CAM
     socket.on('connect', () => {
       setConnected(true);
       socket.emit('JOIN', { sessionId, role });
+      console.log('[10] CROUPIER SOCKET CONNECTED', sessionId, role);
     });
     socket.on('disconnect', () => setConnected(false));
-    socket.on('GAME_STATE', (msg: { state: GameState }) => setState(msg.state));
+    socket.on('GAME_STATE', (msg: { state: GameState }) => {
+      console.log('[10] CROUPIER_RECEIVED GAME_STATE', {
+        phase: msg.state?.phase,
+        p1: msg.state?.players?.[0]?.hands?.[0]?.cards,
+      });
+      setState(msg.state);
+      console.log('[11] CROUPIER_RENDERED');
+    });
     socket.on('CAMERA_STATUS', (msg: { connected: boolean; fps?: number; latencyMs?: number }) =>
       setCameraStatus({ connected: msg.connected, fps: msg.fps, latencyMs: msg.latencyMs }),
     );
     socket.on('ERROR', (msg: { message: string }) => setLastError(msg.message));
-    socket.on('EVENT_IGNORED', (msg: { reason: string }) => setLastError(msg.reason));
+    socket.on('EVENT_IGNORED', (msg: { reason: string }) => {
+      console.warn('[CROUPIER] EVENT_IGNORED', msg.reason);
+      setLastError(msg.reason);
+    });
     socket.on('CARD_NEEDS_CONFIRMATION', (msg: unknown) => setNeedsCardConfirm(msg));
+    socket.on(
+      'CARD_PIPELINE',
+      (msg: { zone?: string; card?: { rank: string; suit: string }; source?: string }) => {
+        const line = `EVENT RECEIVED ${msg.source ?? ''} ${msg.zone ?? ''} ${msg.card?.rank ?? ''}${msg.card?.suit ?? ''}`;
+        console.log('[10]', line, msg);
+        setLastPipeline(line);
+      },
+    );
 
     return () => {
       socket.disconnect();
@@ -106,6 +126,7 @@ export function useSessionSocket(sessionId: string | null, role: 'DEALER' | 'CAM
     state,
     cameraStatus,
     lastError,
+    lastPipeline,
     needsCardConfirm,
     clearError: () => setLastError(null),
     clearConfirm: () => setNeedsCardConfirm(null),

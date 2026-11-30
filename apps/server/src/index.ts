@@ -14,17 +14,20 @@ import {
 } from '@bk/shared';
 import { SessionStore } from './sessionStore.js';
 import { EventProcessor } from './eventProcessor.js';
+import { addDetectedCard } from './addDetectedCard.js';
 import { visionService } from './vision/visionService.js';
 import type { VisionAnalyzeRequest, VisionZoneKey } from './vision/types.js';
+import { letterToSuit } from './vision/types.js';
 
 const PORT = Number(process.env.PORT || 8787);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '*';
+const VISION_MODE = (process.env.VISION_MODE || 'DEBUG').toUpperCase();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 await visionService.init();
 const visionStatus = visionService.status();
 console.log(
-  `[bkblackjack] Vision ${visionStatus.vision} provider=${visionStatus.provider} model=${visionStatus.model} status=${visionStatus.modelStatus} geminiKey=${visionStatus.hasGeminiKey}`,
+  `[bkblackjack] VisionMode=${VISION_MODE} Vision ${visionStatus.vision} provider=${visionStatus.provider} model=${visionStatus.model} status=${visionStatus.modelStatus} geminiKey=${visionStatus.hasGeminiKey}`,
 );
 
 function resolveWebDist(): string | null {
@@ -78,8 +81,28 @@ function resolvePublicWebUrl(req: express.Request): string {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'bkblackjack', ts: Date.now(), vision: visionService.status() });
+  res.json({
+    ok: true,
+    service: 'bkblackjack',
+    ts: Date.now(),
+    visionMode: VISION_MODE,
+    vision: visionService.status(),
+  });
 });
+
+function parseCardInput(input: PlayingCard | string): PlayingCard | null {
+  if (typeof input !== 'string') {
+    if (input?.rank && input?.suit) return input;
+    return null;
+  }
+  const m = input.trim().toUpperCase().match(/^(10|[A2-9JQK])([SHDC♥♦♣♠])$/);
+  if (!m) return null;
+  const suitLetter =
+    m[2] === '♥' ? 'H' : m[2] === '♦' ? 'D' : m[2] === '♣' ? 'C' : m[2] === '♠' ? 'S' : m[2];
+  const suit = letterToSuit(suitLetter);
+  if (!suit) return null;
+  return { rank: m[1] as PlayingCard['rank'], suit };
+}
 
 app.get('/api/vision/status', (_req, res) => {
   res.json(visionService.status());
@@ -186,6 +209,49 @@ function room(sessionId: string) {
 }
 
 /**
+ * TEST 1 — transport only (no camera, no Gemini).
+ * POST { sessionId, zone?: 'PLAYER_1', card?: 'AH' | {rank,suit} }
+ */
+app.post('/api/debug/add-card', (req, res) => {
+  try {
+    const body = req.body as {
+      sessionId?: string;
+      zone?: ZoneId;
+      card?: PlayingCard | string;
+      source?: 'TEST' | 'GEMINI' | 'VISION' | 'MANUAL';
+    };
+    if (!body?.sessionId) {
+      res.status(400).json({ error: 'sessionId required' });
+      return;
+    }
+    const zone = (body.zone || 'PLAYER_1') as ZoneId;
+    const card = parseCardInput(body.card ?? 'AH');
+    if (!card) {
+      res.status(400).json({ error: 'invalid card — use AH or {rank,suit}' });
+      return;
+    }
+    if (!['DEALER', 'PLAYER_1', 'PLAYER_2', 'PLAYER_3'].includes(zone)) {
+      res.status(400).json({ error: 'invalid zone' });
+      return;
+    }
+
+    console.log(`[1..4] SKIPPED (debug inject) → addDetectedCard`);
+    const out = addDetectedCard(
+      store,
+      io,
+      body.sessionId,
+      zone,
+      card,
+      body.source || 'TEST',
+    );
+    res.status(out.ok ? 200 : 409).json(out);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
  * Analyze one zone crop with Vision AI (Gemini/OpenAI).
  * Client must only call when local change detection fires — not every frame.
  */
@@ -209,27 +275,22 @@ app.post('/api/vision/analyze', async (req, res) => {
       mimeType: body.mimeType || 'image/jpeg',
     });
 
-    const session = store.get(body.sessionId);
-    if (session && out.events.length) {
-      for (const ev of out.events) {
-        if (ev.type === 'CARD_ADDED') {
-          const result = session.engine.receiveCard(ev.zone, {
-            rank: ev.card.rank,
-            suit: ev.card.suit,
-          });
-          store.logEvent(session.id, 'VISION_CARD_ADDED', { ...ev, engine: result });
-        } else if (ev.type === 'CARD_REMOVED') {
-          store.logEvent(session.id, 'VISION_CARD_REMOVED', ev);
-        }
+    const injectResults = [];
+    for (const ev of out.events) {
+      if (ev.type === 'CARD_ADDED') {
+        console.log(`[4] CARD_IDENTIFIED ${ev.zone} ${ev.card.code}`);
+        const injected = addDetectedCard(
+          store,
+          io,
+          body.sessionId,
+          ev.zone,
+          { rank: ev.card.rank, suit: ev.card.suit },
+          'GEMINI',
+        );
+        injectResults.push(injected);
+      } else if (ev.type === 'CARD_REMOVED') {
+        store.logEvent(body.sessionId, 'VISION_CARD_REMOVED', ev);
       }
-      store.persistState(session);
-      io.to(room(session.id)).emit('GAME_STATE', {
-        eventId: createEventId(),
-        timestamp: Date.now(),
-        sessionId: session.id,
-        type: 'GAME_STATE',
-        state: session.engine.getState(),
-      });
     }
 
     const sid = body.sessionId.toUpperCase();
@@ -243,9 +304,10 @@ app.post('/api/vision/analyze', async (req, res) => {
       events: out.events,
       skipped: out.skipped,
       reason: out.reason,
+      injectResults,
     });
 
-    res.json(out);
+    res.json({ ...out, injectResults });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[vision/analyze]', message);
@@ -355,28 +417,43 @@ io.on('connection', (socket) => {
       if (!session) return;
       if (store.seenEvent(session, msg.eventId)) return;
 
-      const result = processor.handleCard(session, msg.payload as never);
-      if ('needsConfirmation' in result && result.needsConfirmation) {
+      const payload = msg.payload;
+      if (payload.status === 'MOVING' || payload.status === 'CANDIDATE') {
+        return;
+      }
+      if (payload.status === 'NEEDS_CONFIRMATION' || !payload.rank || !payload.suit) {
         io.to(room(session.id)).emit('CARD_NEEDS_CONFIRMATION', {
           eventId: createEventId(),
           timestamp: Date.now(),
           sessionId: session.id,
           type: 'CARD_NEEDS_CONFIRMATION',
-          payload: msg.payload,
+          payload,
         });
         return;
       }
-      if ('ignored' in result && result.ignored && 'reason' in result) {
-        socket.emit('EVENT_IGNORED', {
-          eventId: createEventId(),
-          timestamp: Date.now(),
-          sessionId: session.id,
-          type: 'EVENT_IGNORED',
-          reason: result.reason,
-          originalType: 'CARD_UPDATE',
-        });
+      if (payload.status === 'HIDDEN') {
+        const result = processor.handleCard(session, payload as never);
+        if ('ignored' in result && result.ignored && 'reason' in result) {
+          socket.emit('EVENT_IGNORED', {
+            eventId: createEventId(),
+            timestamp: Date.now(),
+            sessionId: session.id,
+            type: 'EVENT_IGNORED',
+            reason: result.reason,
+            originalType: 'CARD_UPDATE',
+          });
+        }
+        broadcastState(session.id);
+        return;
       }
-      broadcastState(session.id);
+      addDetectedCard(
+        store,
+        io,
+        session.id,
+        payload.zone,
+        { rank: payload.rank, suit: payload.suit },
+        'VISION',
+      );
     },
   );
 
@@ -447,7 +524,26 @@ io.on('connection', (socket) => {
         }
         case 'MANUAL_ADD_CARD': {
           const p = payload as { zone: ZoneId; card: PlayingCard | { hidden: true } };
-          result = session.engine.receiveCard(p.zone, p.card);
+          if ('hidden' in p.card && p.card.hidden) {
+            result = session.engine.receiveCard(p.zone, p.card);
+          } else {
+            const injected = addDetectedCard(
+              store,
+              io,
+              session.id,
+              p.zone,
+              p.card as PlayingCard,
+              'MANUAL',
+            );
+            result = injected.ok
+              ? { ok: true }
+              : { ok: false, reason: injected.reason };
+            // addDetectedCard already broadcast — skip duplicate below
+            if (injected.ok) {
+              store.logEvent(session.id, command, payload);
+              return;
+            }
+          }
           break;
         }
         case 'CORRECT_CARD': {

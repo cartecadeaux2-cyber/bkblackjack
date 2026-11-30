@@ -40,6 +40,11 @@ export interface VisionAnalyzeResponse {
   skipped?: boolean;
   reason?: string;
   error?: string;
+  injectResults?: Array<{
+    ok: boolean;
+    reason?: string;
+    pipeline?: string[];
+  }>;
 }
 
 export interface CropPacket {
@@ -69,6 +74,30 @@ export async function fetchVisionStatus() {
     hasGeminiKey: boolean;
     hasOpenAIKey: boolean;
   }>;
+}
+
+/** TEST 1 — no camera, no Gemini. Same path as real detection. */
+export async function injectDebugCard(
+  sessionId: string,
+  zone: VisionZoneKey = 'PLAYER_1',
+  card: string | { rank: string; suit: string } = 'AH',
+) {
+  const res = await fetch(`${CONFIG.apiUrl}/api/debug/add-card`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, zone, card, source: 'TEST' }),
+  });
+  const json = await res.json();
+  return { httpStatus: res.status, ...json } as {
+    httpStatus: number;
+    ok: boolean;
+    reason?: string;
+    autoStartedRound?: boolean;
+    expected?: unknown;
+    pipeline?: string[];
+    state?: unknown;
+    error?: string;
+  };
 }
 
 /** Local presence cleared — no Gemini. */

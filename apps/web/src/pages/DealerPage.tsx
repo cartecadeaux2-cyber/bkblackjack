@@ -15,7 +15,7 @@ export function DealerPage() {
   );
   const [creating, setCreating] = useState(false);
 
-  const { connected, state, cameraStatus, lastError, clearError, emitDealer } =
+  const { connected, state, cameraStatus, lastError, lastPipeline, clearError, emitDealer } =
     useSessionSocket(sessionId, 'DEALER');
 
   // Always use current origin so QR never points to an old Netlify URL.
@@ -106,11 +106,14 @@ export function DealerPage() {
             <div className="panel" style={{ marginBottom: '1rem' }}>
               <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
                 <span className={`status-pill ${connected ? 'ok' : 'bad'}`}>
-                  Serveur {connected ? 'CONNECTÉ' : 'HORS LIGNE'}
+                  CROUPIER SOCKET {connected ? 'CONNECTED' : 'OFF'}
                 </span>
                 <span className={`status-pill ${cameraStatus.connected ? 'ok' : 'bad'}`}>
                   Caméra {cameraStatus.connected ? 'CONNECTED' : 'DISCONNECTED'}
                 </span>
+                {lastPipeline && (
+                  <span className="status-pill ok">{lastPipeline}</span>
+                )}
                 {cameraStatus.fps != null && (
                   <span className="status-pill">FPS {cameraStatus.fps}</span>
                 )}
@@ -221,7 +224,33 @@ export function DealerPage() {
             </div>
 
             <div className="actions" style={{ justifyContent: 'flex-start', marginTop: '1rem' }}>
-              <button className="btn btn-primary" onClick={() => emitDealer('START_ROUND')}>
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  if (!sessionId) return;
+                  try {
+                    const res = await fetch(`${CONFIG.apiUrl}/api/debug/add-card`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        sessionId,
+                        zone: 'PLAYER_1',
+                        card: 'AH',
+                        source: 'TEST',
+                      }),
+                    });
+                    const data = await res.json();
+                    if (!data.ok) {
+                      alert(`TEST CARD échoué: ${data.reason || data.error || res.status}`);
+                    }
+                  } catch (e) {
+                    alert(`TEST CARD erreur: ${e}`);
+                  }
+                }}
+              >
+                TEST CARD → CROUPIER (A♥ P1)
+              </button>
+              <button className="btn" onClick={() => emitDealer('START_ROUND')}>
                 Démarrer manche
               </button>
               <button className="btn" onClick={() => emitDealer('NEXT_ROUND')}>

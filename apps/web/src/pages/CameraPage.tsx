@@ -15,6 +15,7 @@ import {
   buildCropPacket,
   clearVisionZone,
   fetchVisionStatus,
+  injectDebugCard,
   type VisionZoneKey,
 } from '../vision/visionApi';
 
@@ -103,7 +104,7 @@ export function CameraPage() {
 
   const [running, setRunning] = useState(false);
   const [locked, setLocked] = useState(false);
-  /** Auto Gemini on PRESENT — OFF by default to protect free-tier quota */
+  /** DEBUG: no automatic Gemini — only TEST buttons */
   const [liveId, setLiveId] = useState(false);
   const [diag, setDiag] = useState('Démarre la caméra');
   const [stepIndex, setStepIndex] = useState(0);
@@ -465,9 +466,32 @@ export function CameraPage() {
         pushLog(
           `${zone} ← ${out.result.status} [${out.result.cards.map((c) => c.code).join(',')}] ${geminiMs}ms`,
         );
-        setDiag(
-          `${ZONE_LABEL[zone]} → ${cards}${confPct ? ` ${confPct}%` : ''} · TOTAL ${(totalMs / 1000).toFixed(3)}s`,
-        );
+        const injects = out.injectResults ?? [];
+        for (const inj of injects) {
+          for (const line of inj.pipeline ?? []) pushLog(line);
+          pushLog(
+            inj.ok
+              ? `[inject] OK → croupier`
+              : `[inject] FAIL ${inj.reason ?? '?'}`,
+          );
+        }
+        if (injects.length && injects.every((i) => i.ok)) {
+          setDiag(
+            `${ZONE_LABEL[zone]} → ${cards} injecté CROUPIER · ${(totalMs / 1000).toFixed(3)}s`,
+          );
+        } else if (injects.length) {
+          setDiag(
+            `${ZONE_LABEL[zone]} → ${cards} mais moteur a rejeté: ${injects.map((i) => i.reason).join('; ')}`,
+          );
+        } else if (out.result.cards.length) {
+          setDiag(
+            `${ZONE_LABEL[zone]} → ${cards} — pas d’événement CARD_ADDED (tracker)`,
+          );
+        } else {
+          setDiag(
+            `${ZONE_LABEL[zone]} → ${cards}${confPct ? ` ${confPct}%` : ''} · TOTAL ${(totalMs / 1000).toFixed(3)}s`,
+          );
+        }
       } catch (e) {
         if ((e as Error).name === 'AbortError') return;
         const err = e as Error & { httpStatus?: number; body?: unknown };
@@ -512,20 +536,34 @@ export function CameraPage() {
   );
 
   const scheduleIdentify = useCallback(
-    (zone: ZoneKey, reason: string) => {
-      if (quotaRef.current) return;
-      if (!liveIdRef.current) return;
-      if (idRequested.current[zone]) return;
-      const prev = debounceTimer.current[zone];
-      if (prev) window.clearTimeout(prev);
-      debounceTimer.current[zone] = window.setTimeout(() => {
-        if (idRequested.current[zone] || quotaRef.current || !liveIdRef.current) return;
-        idRequested.current[zone] = true; // reserve before call
-        void runGemini(zone, reason, false);
-      }, STABILIZE_MS);
+    (_zone: ZoneKey, reason: string) => {
+      // VISION_MODE=DEBUG — never auto-call Gemini
+      pushLog(`PRESENT ${reason} — no auto Gemini (DEBUG). Use TEST buttons.`);
     },
-    [runGemini],
+    [pushLog],
   );
+
+  const testCardToCroupier = useCallback(async () => {
+    pushLog('[TEST] CARD → CROUPIER (no Gemini)');
+    setLastEvent('TEST CARD → BACKEND');
+    try {
+      const out = await injectDebugCard(sessionId.toUpperCase(), 'PLAYER_1', 'AH');
+      for (const line of out.pipeline ?? []) pushLog(line);
+      if (out.ok) {
+        setDiag('TEST CARD OK — regarde le site CROUPIER : P1 = A♥');
+        setLastEvent('TEST CARD OK → WEBSOCKET');
+        setParsedLine('P1 → AH (inject TEST)');
+      } else {
+        setDiag(`TEST CARD ÉCHEC: ${out.reason || out.error}`);
+        setLastEvent(`TEST FAIL: ${out.reason || out.error}`);
+        setRawResponse(JSON.stringify(out, null, 2));
+      }
+    } catch (e) {
+      setDiag(`TEST CARD erreur réseau: ${e}`);
+      pushLog(`TEST err ${e}`);
+    }
+    setLogs([...logRef.current]);
+  }, [sessionId, pushLog]);
 
   const onLocalClear = useCallback(
     async (zone: ZoneKey) => {
@@ -1003,34 +1041,12 @@ export function CameraPage() {
             VERROUILLER (table vide)
           </button>
         )}
+        <button className="btn btn-primary" onClick={() => void testCardToCroupier()}>
+          TEST CARD → CROUPIER
+        </button>
         {locked && (
-          <button className="btn btn-primary" onClick={testGemini}>
+          <button className="btn" onClick={testGemini}>
             TEST GEMINI (P1)
-          </button>
-        )}
-        {locked && (
-          <button
-            className="btn"
-            disabled={providerInfo.vision === 'QUOTA'}
-            onClick={() => {
-              if (providerInfo.vision === 'QUOTA') {
-                setDiag('Quota ouvert — Live ID impossible');
-                return;
-              }
-              setLiveId((v) => {
-                const next = !v;
-                liveIdRef.current = next;
-                pushLog(`LIVE ID ${next ? 'ON' : 'OFF'}`);
-                setDiag(
-                  next
-                    ? 'Live ID ON — 1 Gemini par nouvelle présence'
-                    : 'Live ID OFF — présence seule + TEST manuel',
-                );
-                return next;
-              });
-            }}
-          >
-            {liveId ? 'LIVE ID ON' : 'LIVE ID OFF'}
           </button>
         )}
         {locked && (
