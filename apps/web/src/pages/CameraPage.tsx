@@ -309,20 +309,30 @@ export function CameraPage() {
   );
 
   const onYoloCard = useCallback(
-    (zone: ZoneKey, cardsPretty: string, added: string | null) => {
-      if (added) logIdentity(zone, prettyCardCode(added));
+    (
+      zone: ZoneKey,
+      view: { phase: string; display: string; codes: string[] },
+      confirmedNew: string | null,
+    ) => {
+      if (confirmedNew) {
+        logIdentity(zone, `CONFIRMED ${prettyCardCode(confirmedNew)}`);
+        setDiag(`${ZONE_LABEL[zone]} → ${prettyCardCode(confirmedNew)}`);
+      } else if (view.phase === 'IDENTIFYING') {
+        logIdentity(zone, 'IDENTIFYING');
+      } else if (view.phase === 'UNKNOWN') {
+        logIdentity(zone, 'UNKNOWN');
+      }
       setZoneUi((p) => ({
         ...p,
         [zone]: {
           phase: 'PRESENT',
           label: 'CARD PRESENT',
-          cards: cardsPretty,
+          cards: view.display,
         },
       }));
       setIdPerf(
-        `${ZONE_LABEL[zone]} YOLO ${cardsPretty} · ${yoloIdRef.current.lastInferenceMs}ms (${yoloIdRef.current.ep})`,
+        `${ZONE_LABEL[zone]} ${view.phase} ${view.display} · ${yoloIdRef.current.lastInferenceMs}ms (${yoloIdRef.current.ep})`,
       );
-      setDiag(`${ZONE_LABEL[zone]} → ${cardsPretty}`);
     },
     [logIdentity],
   );
@@ -473,15 +483,21 @@ export function CameraPage() {
                 }
               } else if (presence === 'PRESENT' || presence === 'REMOVING') {
                 presenceLocked.current[key] = true;
-                const yoloCards = yoloIdRef.current.prettyOf(key);
+                const id = yoloIdRef.current.view(key);
+                // Presence yes — identity only if confirmed; else IDENTIFYING / UNKNOWN
                 const keep =
-                  yoloCards !== '…'
-                    ? yoloCards
-                    : cur?.cards &&
-                        cur.cards !== 'EMPTY' &&
-                        cur.cards !== '—'
-                      ? cur.cards
-                      : '…';
+                  id.phase === 'CONFIRMED' || id.phase === 'STABLE'
+                    ? id.display
+                    : id.phase === 'UNKNOWN'
+                      ? 'IDENTITY_UNKNOWN'
+                      : id.phase === 'IDENTIFYING'
+                        ? 'IDENTIFYING'
+                        : cur?.cards &&
+                            cur.cards !== 'EMPTY' &&
+                            cur.cards !== '—' &&
+                            cur.cards !== '…'
+                          ? cur.cards
+                          : 'IDENTIFYING';
                 next[key] = {
                   phase: 'PRESENT',
                   label: 'CARD PRESENT',
