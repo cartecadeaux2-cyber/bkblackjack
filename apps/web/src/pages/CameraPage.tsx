@@ -80,7 +80,7 @@ export function CameraPage() {
     new ZonePresenceTracker({
       borderInsetFrac: 0.12,
       confirmFrames: 3,
-      clearFrames: 4,
+      clearFrames: 12, // anti-flicker: stay PRESENT until long absence
     }),
   );
   const localRecRef = useRef(new LocalCardRecognizer(0.58));
@@ -446,27 +446,40 @@ export function CameraPage() {
             setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
           }
         } else {
-          setZoneUi((p) => ({
-            ...p,
-            [zone]: {
-              phase: 'PRESENT',
-              label: 'CARD PRESENT',
-              cards: 'IDENTITY_UNKNOWN',
-            },
-          }));
+          // Presence stays CARD_PRESENT — identity may be unknown (never force EMPTY)
+          setZoneUi((p) => {
+            const prev = p[zone];
+            const keepId =
+              prev?.cards &&
+              prev.cards !== 'EMPTY' &&
+              prev.cards !== '…' &&
+              prev.cards !== 'IDENTITY_UNKNOWN' &&
+              prev.label === 'IDENTIFIED'
+                ? prev.cards
+                : 'IDENTITY_UNKNOWN';
+            return {
+              ...p,
+              [zone]: {
+                phase: 'PRESENT',
+                label: 'CARD PRESENT',
+                cards: keepId,
+              },
+            };
+          });
           idRequested.current[zone] = false;
-          // One quick retry if still present (~220ms)
+          // One quiet retry — does not touch presence
           window.setTimeout(() => {
             if (
               phaseRef.current === 'GAME_RUNNING' &&
-              prevPresence.current[zone] === 'PRESENT' &&
+              (prevPresence.current[zone] === 'PRESENT' ||
+                prevPresence.current[zone] === 'REMOVING') &&
               !busyZone.current[zone] &&
               !idRequested.current[zone]
             ) {
               void identifyRef.current(zone, 'retry');
             }
-          }, 220);
-          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT — recapture…`);
+          }, 280);
+          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT — identité en cours`);
         }
       } finally {
         if (inFlight.current[zone] === seq) {
@@ -631,23 +644,18 @@ export function CameraPage() {
                   label: 'CARD_CANDIDATE',
                   cards: '…',
                 };
-              } else if (presence === 'PRESENT') {
+              } else if (presence === 'PRESENT' || presence === 'REMOVING') {
+                // REMOVING still displays as CARD PRESENT (no flicker to EMPTY)
+                const keep =
+                  cur?.cards &&
+                  cur.cards !== 'EMPTY' &&
+                  cur.cards !== '—'
+                    ? cur.cards
+                    : '…';
                 next[key] = {
-                  phase: 'PRESENT',
+                  phase: presence === 'REMOVING' ? 'REMOVING' : 'PRESENT',
                   label: 'CARD PRESENT',
-                  cards:
-                    cur?.cards &&
-                    cur.cards !== 'EMPTY' &&
-                    cur.cards !== '—' &&
-                    cur.cards !== '…'
-                      ? cur.cards
-                      : '…',
-                };
-              } else if (presence === 'REMOVING') {
-                next[key] = {
-                  phase: 'REMOVING',
-                  label: 'CARD_REMOVAL_CANDIDATE',
-                  cards: cur?.cards && cur.cards !== 'EMPTY' ? cur.cards : '…',
+                  cards: keep,
                 };
               }
             }
@@ -663,11 +671,10 @@ export function CameraPage() {
             ) {
               if (!idRequested.current[key]) scheduleIdentify(key, 'present');
             }
+            // Only clear when firmly ABSENT (never on REMOVING / ID failure)
             if (
               presence === 'ABSENT' &&
-              prev &&
-              prev !== 'ABSENT' &&
-              prev !== 'CANDIDATE'
+              (prev === 'PRESENT' || prev === 'REMOVING')
             ) {
               void onLocalClear(key);
             }

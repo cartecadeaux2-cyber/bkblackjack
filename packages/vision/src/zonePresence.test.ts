@@ -58,8 +58,8 @@ describe('ZonePresenceTracker', () => {
     });
 
     const tracker = new ZonePresenceTracker({
-      confirmFrames: 4,
-      clearFrames: 4,
+      confirmFrames: 3,
+      clearFrames: 12,
     });
     expect(tracker.captureBaselines(empty, [{ zone: 'PLAYER_1', rect }])).toBe(1);
 
@@ -75,12 +75,51 @@ describe('ZonePresenceTracker', () => {
     expect(present).toBe(true);
     expect(tracker.getSnapshots()[0].phase).toBe('PRESENT');
 
+    // Brief empty flashes must NOT clear PRESENT
+    for (let i = 0; i < 3; i++) {
+      expect(tracker.update(empty)[0].phase).not.toBe('ABSENT');
+      expect(tracker.update(withCard)[0].phase).toBe('PRESENT');
+    }
+
+    // Long continuous absence → EMPTY (need clearFrames*2 strong empties)
     let absent = false;
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 40; i++) {
       const s = tracker.update(empty);
       if (s[0].phase === 'ABSENT') absent = true;
     }
     expect(absent).toBe(true);
+  });
+
+  it('does not flicker EMPTY while card stays (anti-flicker)', () => {
+    const W = 240;
+    const H = 200;
+    const rect = { x: 20, y: 20, w: 200, h: 160 };
+    const empty = makeFrame(W, H, () => [25, 90, 40]);
+    const withCard = makeFrame(W, H, (x, y) => {
+      if (x >= 70 && x < 170 && y >= 55 && y < 155) return [240, 238, 232];
+      return [25, 90, 40];
+    });
+    // Noisy frame: card still there but slightly darker (should not clear)
+    const noisy = makeFrame(W, H, (x, y) => {
+      if (x >= 70 && x < 170 && y >= 55 && y < 155) return [200, 198, 190];
+      return [28, 92, 42];
+    });
+
+    const tracker = new ZonePresenceTracker({ confirmFrames: 3, clearFrames: 12 });
+    tracker.captureBaselines(empty, [{ zone: 'PLAYER_2', rect }]);
+    for (let i = 0; i < 5; i++) tracker.update(withCard);
+    expect(tracker.getSnapshots()[0].phase).toBe('PRESENT');
+
+    for (let i = 0; i < 20; i++) {
+      const frame = i % 3 === 0 ? noisy : withCard;
+      const s = tracker.update(frame);
+      expect(s[0].phase).not.toBe('ABSENT');
+      expect(s[0].present || s[0].phase === 'REMOVING' || s[0].phase === 'PRESENT').toBe(
+        true,
+      );
+      // Must not report present=false for locked card sitting still
+      if (s[0].phase === 'PRESENT') expect(s[0].present).toBe(true);
+    }
   });
 
   it('rejects thin border-like changes', () => {

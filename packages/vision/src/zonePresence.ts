@@ -37,6 +37,8 @@ interface ZoneRuntime {
   baseMean: number;
   phase: PresencePhase;
   framesInPhase: number;
+  /** Consecutive strong-empty frames while PRESENT / REMOVING */
+  missStreak: number;
   lastScore: number;
   lastMeanDiff: number;
   lastBlobFrac: number;
@@ -65,9 +67,12 @@ export interface PresenceConfig {
   maxAspect: number;
   /** Fill: changed cells / bbox cells */
   minFill: number;
-  /** Consecutive occupied frames → PRESENT */
+  /** Consecutive occupied frames → PRESENT (fast appear) */
   confirmFrames: number;
-  /** Consecutive empty frames → ABSENT */
+  /**
+   * Consecutive STRONG-empty frames required to leave PRESENT.
+   * High on purpose — anti-flicker while a real card sits still.
+   */
   clearFrames: number;
 }
 
@@ -75,7 +80,6 @@ const DEFAULTS: PresenceConfig = {
   borderInsetFrac: 0.12,
   borderInsetMinPx: 8,
   gridLong: 32,
-  // Slightly more reactive — still rejects felt/border noise
   changeLuma: 22,
   minMad: 14,
   minBlobFrac: 0.08,
@@ -86,7 +90,8 @@ const DEFAULTS: PresenceConfig = {
   maxAspect: 2.6,
   minFill: 0.28,
   confirmFrames: 3,
-  clearFrames: 4,
+  // ~350–500ms of continuous absence at 30fps before EMPTY
+  clearFrames: 12,
 };
 
 /**
@@ -145,6 +150,7 @@ export class ZonePresenceTracker {
         baseMean: grid.mean,
         phase: 'ABSENT',
         framesInPhase: 0,
+        missStreak: 0,
         lastScore: 0,
         lastMeanDiff: 0,
         lastBlobFrac: 0,
@@ -177,8 +183,14 @@ export class ZonePresenceTracker {
       rt.lastBlobAspect = analysis.aspect;
 
       const occupied = analysis.isCardLike;
-      // Empty only when clearly no card-like blob (hysteresis)
-      const empty = !analysis.isCardLike && analysis.blobFrac < this.cfg.minBlobFrac * 0.5;
+      // While locked PRESENT: require STRONG emptiness (anti-flicker).
+      // A weak/noisy frame must NOT drop presence.
+      const lockedPresent = rt.phase === 'PRESENT' || rt.phase === 'REMOVING';
+      const empty = lockedPresent
+        ? !analysis.isCardLike &&
+          analysis.blobFrac < this.cfg.minBlobFrac * 0.35 &&
+          analysis.mad < this.cfg.minMad * 0.55
+        : !analysis.isCardLike && analysis.blobFrac < this.cfg.minBlobFrac * 0.5;
 
       this.advance(rt, occupied, empty);
 
@@ -215,6 +227,7 @@ export class ZonePresenceTracker {
   private advance(rt: ZoneRuntime, occupied: boolean, empty: boolean): void {
     switch (rt.phase) {
       case 'ABSENT':
+        rt.missStreak = 0;
         if (occupied) {
           rt.phase = 'CANDIDATE';
           rt.framesInPhase = 1;
@@ -228,32 +241,44 @@ export class ZonePresenceTracker {
           if (rt.framesInPhase >= this.cfg.confirmFrames) {
             rt.phase = 'PRESENT';
             rt.framesInPhase = 0;
+            rt.missStreak = 0;
           }
         } else {
+          // Lose candidate quickly — card not confirmed yet
           rt.phase = 'ABSENT';
           rt.framesInPhase = 0;
+          rt.missStreak = 0;
         }
         break;
       case 'PRESENT':
+        // LOCKED: stay PRESENT until many consecutive strong-empty frames
         if (empty) {
-          rt.phase = 'REMOVING';
-          rt.framesInPhase = 1;
+          rt.missStreak += 1;
+          if (rt.missStreak >= this.cfg.clearFrames) {
+            rt.phase = 'REMOVING';
+            rt.framesInPhase = rt.missStreak;
+          }
+          // else: keep PRESENT (anti-flicker)
         } else {
+          rt.missStreak = 0;
           rt.framesInPhase += 1;
         }
         break;
       case 'REMOVING':
         if (empty) {
-          rt.framesInPhase += 1;
-          if (rt.framesInPhase >= this.cfg.clearFrames) {
+          rt.missStreak += 1;
+          rt.framesInPhase = rt.missStreak;
+          // Need another full clearFrames streak after entering REMOVING
+          if (rt.missStreak >= this.cfg.clearFrames * 2) {
             rt.phase = 'ABSENT';
             rt.framesInPhase = 0;
+            rt.missStreak = 0;
           }
-        } else if (occupied) {
-          rt.phase = 'PRESENT';
-          rt.framesInPhase = 0;
         } else {
-          rt.framesInPhase += 1;
+          // Any non-empty / card-like signal → lock PRESENT again
+          rt.phase = 'PRESENT';
+          rt.missStreak = 0;
+          rt.framesInPhase = 0;
         }
         break;
     }
