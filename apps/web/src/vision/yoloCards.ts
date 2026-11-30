@@ -73,7 +73,8 @@ export class YoloCardModel {
   readonly modelPath = '/models/playing-cards.onnx';
 
   constructor(opts?: { confThr?: number; iouThr?: number }) {
-    this.confThr = opts?.confThr ?? 0.12;
+    // Slightly higher than raw training floor — fewer false positives on felt
+    this.confThr = opts?.confThr ?? 0.22;
     this.iouThr = opts?.iouThr ?? 0.45;
   }
 
@@ -89,6 +90,12 @@ export class YoloCardModel {
     this.confThr = v;
   }
 
+  private epUsed = 'wasm';
+
+  get executionProvider(): string {
+    return this.epUsed;
+  }
+
   async load(modelUrl = this.modelPath): Promise<void> {
     if (this.session) return;
     if (this.loading) return this.loading;
@@ -98,10 +105,33 @@ export class YoloCardModel {
       ort.env.wasm.numThreads = 1;
       ort.env.wasm.simd = true;
       ort.env.wasm.wasmPaths = ORT_CDN;
-      this.session = await ort.InferenceSession.create(modelUrl, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-      });
+
+      // Prefer GPU on desktop; Safari/iOS often lands on wasm (still OK on zone crops)
+      const providers: string[][] = [
+        ['webgpu', 'wasm'],
+        ['webgl', 'wasm'],
+        ['wasm'],
+      ];
+      let lastErr: unknown;
+      for (const eps of providers) {
+        try {
+          this.session = await ort.InferenceSession.create(modelUrl, {
+            executionProviders: eps,
+            graphOptimizationLevel: 'all',
+          });
+          this.epUsed = eps[0];
+          lastErr = undefined;
+          break;
+        } catch (e) {
+          lastErr = e;
+          this.session = null;
+        }
+      }
+      if (!this.session) {
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error('ONNX session create failed');
+      }
     })();
     try {
       await this.loading;
@@ -428,6 +458,15 @@ function parseYoloV8(
   void cropH;
 
   return { hits, maxScore, rawCount };
+}
+
+/** Pretty print QC → Q♣ */
+export function prettyCardCode(code: string): string {
+  return code
+    .replace(/S$/, '♠')
+    .replace(/H$/, '♥')
+    .replace(/D$/, '♦')
+    .replace(/C$/, '♣');
 }
 
 function nmsHits(hits: YoloCardHit[], iouThr: number): YoloCardHit[] {
