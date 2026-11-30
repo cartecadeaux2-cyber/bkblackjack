@@ -6,13 +6,14 @@ import {
   ZonePresenceTracker,
   normalizeRect,
   type Point2D,
+  type PresencePhase,
   type Rect,
 } from '@bk/vision';
 import { useSessionSocket } from '../hooks/useSessionSocket';
 import {
   analyzeZoneCrop,
   buildCropPacket,
-  cropDiffScore,
+  clearVisionZone,
   fetchVisionStatus,
   type VisionZoneKey,
 } from '../vision/visionApi';
@@ -33,8 +34,7 @@ const ZONE_COLOR: Record<ZoneKey, string> = {
   PLAYER_3: '#c45c5c',
 };
 
-/** Local MAD luma threshold — fire change when crop differs from last stable */
-const CHANGE_THR = 8;
+/** Wait after PRESENT confirm before one Gemini ID call */
 const STABILIZE_MS = 150;
 
 interface StoredZones {
@@ -43,7 +43,8 @@ interface StoredZones {
 }
 
 interface ZoneUi {
-  local: 'EMPTY' | 'CARD PRESENT' | '…';
+  phase: PresencePhase | 'EMPTY';
+  local: string;
   cards: string;
   status: string;
   conf: number;
@@ -61,6 +62,14 @@ function storageKey(sessionId: string) {
   return `bk_zones_v3_${sessionId.toUpperCase()}`;
 }
 
+function phaseLabel(p: PresencePhase | 'EMPTY'): string {
+  if (p === 'ABSENT' || p === 'EMPTY') return 'EMPTY';
+  if (p === 'CANDIDATE') return 'CARD_CANDIDATE';
+  if (p === 'PRESENT') return 'CARD_PRESENT';
+  if (p === 'REMOVING') return 'CARD_REMOVED';
+  return String(p);
+}
+
 export function CameraPage() {
   const { sessionId = '' } = useParams();
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -71,24 +80,31 @@ export function CameraPage() {
     new ZonePresenceTracker({
       enterScore: 8,
       exitScore: 5,
-      confirmFrames: 2,
-      clearFrames: 3,
+      confirmFrames: 3,
+      clearFrames: 4,
     }),
   );
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const lockedRef = useRef(false);
-  /** Anchor crop luma — updated only after Gemini result or lock */
-  const anchorLuma = useRef<Partial<Record<ZoneKey, Float32Array>>>({});
-  const armed = useRef<Partial<Record<ZoneKey, boolean>>>({});
+  /** One Gemini ID request per PRESENT cycle */
+  const idRequested = useRef<Partial<Record<ZoneKey, boolean>>>({});
+  const prevPhase = useRef<Partial<Record<ZoneKey, PresencePhase>>>({});
   const debounceTimer = useRef<Partial<Record<ZoneKey, number>>>({});
   const abortRef = useRef<Partial<Record<ZoneKey, AbortController>>>({});
   const inFlight = useRef<Partial<Record<ZoneKey, number>>>({});
+  /** Global: at most one Gemini HTTP in flight */
+  const globalInFlight = useRef(false);
+  const quotaRef = useRef(false);
+  const liveIdRef = useRef(false);
   const rafRef = useRef(0);
   const lastTapAt = useRef(0);
   const logRef = useRef<string[]>([]);
+  const localApiCalls = useRef(0);
 
   const [running, setRunning] = useState(false);
   const [locked, setLocked] = useState(false);
+  /** Auto Gemini on PRESENT — OFF by default to protect free-tier quota */
+  const [liveId, setLiveId] = useState(false);
   const [diag, setDiag] = useState('Démarre la caméra');
   const [stepIndex, setStepIndex] = useState(0);
   const [tapPhase, setTapPhase] = useState<'TL' | 'BR'>('TL');
@@ -99,11 +115,12 @@ export function CameraPage() {
   const [providerInfo, setProviderInfo] = useState({
     ready: false,
     online: false,
-    vision: 'OFFLINE' as 'ONLINE' | 'OFFLINE',
+    vision: 'OFFLINE' as 'ONLINE' | 'OFFLINE' | 'QUOTA',
     provider: '…',
     model: '…',
-    modelStatus: 'UNKNOWN' as 'AVAILABLE' | 'ERROR' | 'UNKNOWN',
+    modelStatus: 'UNKNOWN' as 'AVAILABLE' | 'ERROR' | 'QUOTA' | 'UNKNOWN',
     hasKey: false,
+    circuitRemainingMs: 0,
   });
   const [parsedLine, setParsedLine] = useState('');
   const [sentPreview, setSentPreview] = useState<{
@@ -127,6 +144,7 @@ export function CameraPage() {
   const [frameOk, setFrameOk] = useState(false);
   const [fps, setFps] = useState(0);
   const [analyzing, setAnalyzing] = useState<ZoneKey | null>(null);
+  const [lastEvent, setLastEvent] = useState('NONE');
 
   const { connected, emitCalibration, emitMetrics } = useSessionSocket(
     sessionId.toUpperCase(),
@@ -138,7 +156,7 @@ export function CameraPage() {
 
   const pushLog = useCallback((line: string) => {
     const stamp = new Date().toISOString().slice(11, 19);
-    logRef.current = [`${stamp} ${line}`, ...logRef.current].slice(0, 20);
+    logRef.current = [`${stamp} ${line}`, ...logRef.current].slice(0, 24);
   }, []);
 
   useEffect(() => {
@@ -147,24 +165,38 @@ export function CameraPage() {
   useEffect(() => {
     zonesRef.current = zones;
   }, [zones]);
+  useEffect(() => {
+    liveIdRef.current = liveId;
+  }, [liveId]);
+  useEffect(() => {
+    quotaRef.current = providerInfo.vision === 'QUOTA' || providerInfo.modelStatus === 'QUOTA';
+  }, [providerInfo.vision, providerInfo.modelStatus]);
 
   useEffect(() => {
     pipelineRef.current = new VisionPipeline();
     void fetchVisionStatus()
       .then((s) => {
-        const online = Boolean(s.online ?? s.ready);
+        const quota = Boolean(s.quotaExceeded || s.vision === 'QUOTA' || s.modelStatus === 'QUOTA');
+        const online = !quota && Boolean(s.online ?? s.ready);
         setProviderInfo({
           ready: s.ready,
           online,
-          vision: s.vision ?? (online ? 'ONLINE' : 'OFFLINE'),
+          vision: quota ? 'QUOTA' : s.vision === 'ONLINE' || online ? 'ONLINE' : 'OFFLINE',
           provider: s.provider,
           model: s.model,
           modelStatus: s.modelStatus ?? (online ? 'AVAILABLE' : 'ERROR'),
           hasKey: s.hasGeminiKey || s.hasOpenAIKey,
+          circuitRemainingMs: s.circuitRemainingMs ?? 0,
         });
+        quotaRef.current = quota;
         pushLog(
-          `GEMINI MODEL=${s.model} STATUS=${s.modelStatus ?? '?'} VISION=${s.vision ?? '?'}`,
+          `GEMINI MODEL=${s.model} STATUS=${s.modelStatus ?? '?'} VISION=${quota ? 'QUOTA' : s.vision ?? '?'}`,
         );
+        if (quota) {
+          setLiveId(false);
+          liveIdRef.current = false;
+          setDiag('GEMINI QUOTA EXCEEDED — présence locale OK, ID bloqué');
+        }
       })
       .catch((e) => pushLog(`status err ${e}`));
 
@@ -184,12 +216,38 @@ export function CameraPage() {
   }, [sessionId, pushLog]);
 
   const stepHelp = useMemo(() => {
-    if (locked) return 'Change local → Gemini (1 zone). Caméra non bloquée.';
+    if (providerInfo.vision === 'QUOTA') {
+      return 'QUOTA GEMINI — présence locale active, pas d’ID auto';
+    }
+    if (locked) {
+      return liveId
+        ? 'Présence locale → 1 appel Gemini / pose. Caméra non bloquée.'
+        : 'Présence locale ON · Live ID OFF — utilise TEST GEMINI (P1)';
+    }
     if (!currentZone) return 'Table VIDE → VERROUILLER';
     return tapPhase === 'TL'
       ? `${ZONE_LABEL[currentZone]} : HAUT-GAUCHE`
       : `${ZONE_LABEL[currentZone]} : BAS-DROIT`;
-  }, [locked, currentZone, tapPhase]);
+  }, [locked, currentZone, tapPhase, liveId, providerInfo.vision]);
+
+  const markQuota = useCallback(
+    (msg: string) => {
+      quotaRef.current = true;
+      setLiveId(false);
+      liveIdRef.current = false;
+      setProviderInfo((p) => ({
+        ...p,
+        online: false,
+        vision: 'QUOTA',
+        modelStatus: 'QUOTA',
+        ready: false,
+      }));
+      setLastEvent('GEMINI_QUOTA_EXCEEDED');
+      setDiag('GEMINI QUOTA EXCEEDED — circuit ouvert, 0 nouvel appel');
+      pushLog(`QUOTA ${msg.slice(0, 120)}`);
+    },
+    [pushLog],
+  );
 
   const startCamera = useCallback(async () => {
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -197,7 +255,7 @@ export function CameraPage() {
         facingMode: { ideal: 'environment' },
         width: { ideal: 1280 },
         height: { ideal: 720 },
-        frameRate: { ideal: 30, max: 30 },
+        frameRate: { ideal: 30, max: 60 },
       },
       audio: false,
     });
@@ -245,11 +303,17 @@ export function CameraPage() {
         ZONE_ORDER.map((z) => ({ zone: z as ZoneId, rect: zones[z]! })),
       );
     }
-    anchorLuma.current = {};
-    armed.current = {};
+    idRequested.current = {};
+    prevPhase.current = {};
+    setZoneUi({});
     setLocked(true);
-    setDiag('Lock OK — pose une carte (Gemini sur changement)');
-    pushLog('ZONES LOCK');
+    setLastEvent('ZONES_LOCKED');
+    setDiag(
+      liveIdRef.current
+        ? 'Lock OK — pose une carte (1 Gemini / présence)'
+        : 'Lock OK — présence locale · Live ID OFF',
+    );
+    pushLog('ZONES LOCK · presence baseline');
     emitCalibration({
       zones: payload,
       imageSize: { width: canvas.width, height: canvas.height },
@@ -270,17 +334,32 @@ export function CameraPage() {
   }, [zones, emitCalibration, sessionId, pushLog]);
 
   const runGemini = useCallback(
-    async (zone: ZoneKey, reason: string) => {
+    async (zone: ZoneKey, reason: string, manual: boolean) => {
       const canvas = canvasRef.current;
       const rect = zonesRef.current[zone];
       if (!canvas || !rect) return;
 
-      // Cancel previous in-flight for this zone (keep latest)
+      if (quotaRef.current && !manual) {
+        pushLog(`${zone} SKIP quota (${reason})`);
+        return;
+      }
+      if (quotaRef.current && manual) {
+        setDiag('GEMINI QUOTA EXCEEDED — attends le reset ou change de clé');
+        setLastEvent('GEMINI_QUOTA_EXCEEDED');
+        pushLog('TEST blocked — quota circuit open');
+        return;
+      }
+      if (globalInFlight.current && !manual) {
+        pushLog(`${zone} SKIP busy (${reason})`);
+        return;
+      }
+
       abortRef.current[zone]?.abort();
       const ac = new AbortController();
       abortRef.current[zone] = ac;
       const seq = (inFlight.current[zone] ?? 0) + 1;
       inFlight.current[zone] = seq;
+      globalInFlight.current = true;
 
       const tLocal = performance.now();
       const packet = buildCropPacket(canvas, rect);
@@ -293,6 +372,9 @@ export function CameraPage() {
       });
       setAnalyzing(zone);
       setParsedLine('');
+      setLastEvent(`ANALYSING ${ZONE_LABEL[zone]}`);
+      localApiCalls.current += 1;
+      setApiCalls(localApiCalls.current);
       pushLog(
         `${zone} SEND ${packet.width}x${packet.height} ${packet.bytes}B (${reason})`,
       );
@@ -306,7 +388,13 @@ export function CameraPage() {
           'image/jpeg',
           ac.signal,
         );
-        if (inFlight.current[zone] !== seq) return; // superseded
+        if (inFlight.current[zone] !== seq) return;
+
+        if (out.skipped) {
+          pushLog(`${zone} SKIPPED ${out.reason}`);
+          setDiag(`Skip: ${out.reason}`);
+          return;
+        }
 
         const geminiMs = out.result.latencyMs || Math.round(performance.now() - t0);
         const rawObj = out.result.raw as {
@@ -321,10 +409,13 @@ export function CameraPage() {
             : JSON.stringify(out.result.raw ?? out.result, null, 2),
         );
         setHttpStatus(rawObj?.httpStatus ?? 200);
-        setApiCalls(out.state.apiCalls);
+        if (typeof out.state.apiCalls === 'number') {
+          localApiCalls.current = Math.max(localApiCalls.current, out.state.apiCalls);
+          setApiCalls(localApiCalls.current);
+        }
         const totalMs = Math.round(packet.cropMs + (rawObj?.httpMs ?? geminiMs));
         setTiming({
-          localMs: Math.round((performance.now() - tLocal - packet.cropMs - geminiMs) * 10) / 10,
+          localMs: Math.round((performance.now() - tLocal - packet.cropMs) * 10) / 10,
           cropMs: packet.cropMs,
           geminiMs: rawObj?.httpMs ?? geminiMs,
           parseMs: 1,
@@ -346,46 +437,30 @@ export function CameraPage() {
           out.result.cards.length === 0
             ? `${ZONE_LABEL[zone]} → [] (${out.result.status})`
             : `${ZONE_LABEL[zone]} → ${out.result.cards
-                .map((c) => `${c.code} (${Math.round((c.confidence || out.result.confidence) * 100)}%)`)
+                .map(
+                  (c) =>
+                    `${c.code} (${Math.round((c.confidence || out.result.confidence) * 100)}%)`,
+                )
                 .join(' ')}`;
         setParsedLine(pretty);
+        setLastEvent(
+          out.result.cards.length
+            ? `CARD_ID ${ZONE_LABEL[zone]}=${cards}`
+            : `EMPTY_ID ${ZONE_LABEL[zone]}`,
+        );
 
         setZoneUi((prev) => ({
           ...prev,
           [zone]: {
-            local:
-              out.result.status === 'empty'
-                ? 'EMPTY'
-                : out.result.cards.length
-                  ? 'CARD PRESENT'
-                  : '…',
-            cards,
+            phase: prev[zone]?.phase || 'PRESENT',
+            local: 'CARD_PRESENT',
+            cards: out.result.cards.length ? cards : '[]',
             status: out.result.status,
             conf: out.result.confidence,
           },
         }));
-        setZoneUi((prev) => {
-          const next = { ...prev };
-          for (const z of ZONE_ORDER) {
-            const zs = out.state.zones[z];
-            if (!zs) continue;
-            next[z] = {
-              local: zs.cards.length ? 'CARD PRESENT' : 'EMPTY',
-              cards: zs.cards.map((c) => c.code).join(' ') || 'EMPTY',
-              status: zs.status,
-              conf: zs.confidence,
-            };
-          }
-          return next;
-        });
 
-        const canvasNow = canvasRef.current;
-        const rectNow = zonesRef.current[zone];
-        if (canvasNow && rectNow) {
-          const { luma } = cropDiffScore(canvasNow, rectNow, null);
-          anchorLuma.current[zone] = luma;
-          armed.current[zone] = false;
-        }
+        idRequested.current[zone] = true;
 
         pushLog(
           `${zone} ← ${out.result.status} [${out.result.cards.map((c) => c.code).join(',')}] ${geminiMs}ms`,
@@ -397,11 +472,26 @@ export function CameraPage() {
         if ((e as Error).name === 'AbortError') return;
         const err = e as Error & { httpStatus?: number; body?: unknown };
         const msg = String(err.message);
-        const m404 = /HTTP (\d+)/.exec(msg);
-        setHttpStatus(m404 ? Number(m404[1]) : err.httpStatus ?? null);
+        const mHttp = /HTTP (\d+)/.exec(msg);
+        const code = mHttp ? Number(mHttp[1]) : err.httpStatus ?? null;
+        setHttpStatus(code);
         setRawResponse(msg);
         setParsedLine('');
-        if (/VISION OFFLINE|HTTP 404/.test(msg)) {
+
+        if (code === 429 || /QUOTA_EXCEEDED|quota/i.test(msg)) {
+          markQuota(msg);
+          setZoneUi((prev) => ({
+            ...prev,
+            [zone]: {
+              phase: prev[zone]?.phase || 'PRESENT',
+              local: 'CARD_PRESENT',
+              cards: 'UNKNOWN',
+              status: 'quota',
+              conf: 0,
+            },
+          }));
+          idRequested.current[zone] = true; // do not retry this cycle
+        } else if (/VISION OFFLINE|HTTP 404/.test(msg)) {
           setProviderInfo((p) => ({
             ...p,
             online: false,
@@ -410,28 +500,60 @@ export function CameraPage() {
             ready: false,
           }));
         }
-        pushLog(`${zone} ERROR ${msg}`);
-        setDiag(`Erreur Gemini: ${msg}`);
+        pushLog(`${zone} ERROR ${msg.slice(0, 160)}`);
+        setDiag(`Erreur Gemini: ${msg.slice(0, 120)}`);
       } finally {
+        globalInFlight.current = false;
         if (inFlight.current[zone] === seq) setAnalyzing(null);
         setLogs([...logRef.current]);
       }
     },
-    [sessionId, pushLog],
+    [sessionId, pushLog, markQuota],
   );
 
-  const scheduleGemini = useCallback(
+  const scheduleIdentify = useCallback(
     (zone: ZoneKey, reason: string) => {
-      if (providerInfo.vision === 'OFFLINE' && providerInfo.modelStatus === 'ERROR') {
-        return;
-      }
+      if (quotaRef.current) return;
+      if (!liveIdRef.current) return;
+      if (idRequested.current[zone]) return;
       const prev = debounceTimer.current[zone];
       if (prev) window.clearTimeout(prev);
       debounceTimer.current[zone] = window.setTimeout(() => {
-        void runGemini(zone, reason);
+        if (idRequested.current[zone] || quotaRef.current || !liveIdRef.current) return;
+        idRequested.current[zone] = true; // reserve before call
+        void runGemini(zone, reason, false);
       }, STABILIZE_MS);
     },
-    [runGemini, providerInfo.vision, providerInfo.modelStatus],
+    [runGemini],
+  );
+
+  const onLocalClear = useCallback(
+    async (zone: ZoneKey) => {
+      idRequested.current[zone] = false;
+      const prevTimer = debounceTimer.current[zone];
+      if (prevTimer) window.clearTimeout(prevTimer);
+      abortRef.current[zone]?.abort();
+
+      setZoneUi((prev) => ({
+        ...prev,
+        [zone]: {
+          phase: 'ABSENT',
+          local: 'EMPTY',
+          cards: 'EMPTY',
+          status: 'empty',
+          conf: 1,
+        },
+      }));
+      setLastEvent(`CARD_REMOVED ${ZONE_LABEL[zone]} (local)`);
+      pushLog(`${zone} LOCAL CLEAR — 0 Gemini`);
+
+      try {
+        await clearVisionZone(sessionId.toUpperCase(), zone);
+      } catch (e) {
+        pushLog(`${zone} clear-zone err ${e}`);
+      }
+    },
+    [sessionId, pushLog],
   );
 
   const testGemini = useCallback(() => {
@@ -440,7 +562,8 @@ export function CameraPage() {
       setDiag('Verrouille les zones d’abord');
       return;
     }
-    void runGemini(z, 'TEST GEMINI');
+    // Manual single-shot — does not enable live loop
+    void runGemini(z, 'TEST GEMINI', true);
   }, [runGemini]);
 
   // Camera loop — never awaits Gemini
@@ -482,11 +605,11 @@ export function CameraPage() {
       ctx.drawImage(video, 0, 0, w, h);
 
       let sample = 0;
-      const frame = ctx.getImageData(0, 0, Math.min(8, w), Math.min(8, h));
-      for (let i = 0; i < frame.data.length; i += 4) {
-        sample += frame.data[i] + frame.data[i + 1] + frame.data[i + 2];
+      const probe = ctx.getImageData(0, 0, Math.min(8, w), Math.min(8, h));
+      for (let i = 0; i < probe.data.length; i += 4) {
+        sample += probe.data[i] + probe.data[i + 1] + probe.data[i + 2];
       }
-      const alive = sample / ((frame.data.length / 4) * 3) > 4;
+      const alive = sample / ((probe.data.length / 4) * 3) > 4;
 
       frames++;
       const now = performance.now();
@@ -499,43 +622,73 @@ export function CameraPage() {
       const zmap = zonesRef.current;
       let localMs = 0;
 
-      if (lockedRef.current && alive) {
-        // Presence for UI label
-        const snaps = presenceRef.current.hasBaselines()
-          ? presenceRef.current.update(ctx.getImageData(0, 0, w, h))
-          : [];
+      if (lockedRef.current && alive && presenceRef.current.hasBaselines()) {
+        const frame = ctx.getImageData(0, 0, w, h);
+        const snaps = presenceRef.current.update(frame);
 
-        for (const key of ZONE_ORDER) {
-          const rect = zmap[key];
-          if (!rect) continue;
-          const { score, luma } = cropDiffScore(
-            canvas,
-            rect,
-            anchorLuma.current[key] ?? null,
-          );
-          if (!anchorLuma.current[key]) {
-            anchorLuma.current[key] = luma;
-            continue;
+        const phaseChanges: Array<{
+          key: ZoneKey;
+          phase: PresencePhase;
+          prev?: PresencePhase;
+          score: number;
+        }> = [];
+
+        for (const snap of snaps) {
+          const key = snap.zone as ZoneKey;
+          if (!ZONE_ORDER.includes(key)) continue;
+          const prev = prevPhase.current[key];
+          const phase = snap.phase;
+          if (prev !== phase) {
+            prevPhase.current[key] = phase;
+            phaseChanges.push({ key, phase, prev, score: snap.score });
           }
+        }
 
-          if (score >= CHANGE_THR) {
-            if (!armed.current[key]) {
-              armed.current[key] = true;
-              scheduleGemini(key, `diff=${score.toFixed(1)}`);
-              setZoneUi((prev) => ({
-                ...prev,
-                [key]: {
-                  local: 'CARD PRESENT',
-                  cards: prev[key]?.cards || '…',
-                  status: 'pending',
-                  conf: prev[key]?.conf || 0,
-                },
-              }));
+        if (phaseChanges.length) {
+          setZoneUi((p) => {
+            const next = { ...p };
+            for (const { key, phase } of phaseChanges) {
+              const cur = next[key];
+              const keepId =
+                phase === 'PRESENT' || phase === 'REMOVING'
+                  ? cur?.cards && cur.cards !== 'EMPTY' && cur.cards !== '…'
+                    ? cur.cards
+                    : 'UNKNOWN'
+                  : 'EMPTY';
+              next[key] = {
+                phase,
+                local: phaseLabel(phase),
+                cards:
+                  phase === 'ABSENT'
+                    ? 'EMPTY'
+                    : phase === 'CANDIDATE'
+                      ? '…'
+                      : keepId,
+                status: cur?.status || phase.toLowerCase(),
+                conf: cur?.conf || 0,
+              };
             }
-          } else {
-            armed.current[key] = false;
+            return next;
+          });
+
+          for (const { key, phase, prev, score } of phaseChanges) {
+            // Edge: became PRESENT → optional ONE identify
+            if (phase === 'PRESENT' && prev !== 'PRESENT' && prev !== 'REMOVING') {
+              setLastEvent(`CARD_PRESENT ${ZONE_LABEL[key]}`);
+              if (!idRequested.current[key]) {
+                scheduleIdentify(key, `present score=${score}`);
+              }
+            }
+            // Edge: fully ABSENT after being present/removing → local clear, 0 Gemini
+            if (
+              phase === 'ABSENT' &&
+              prev &&
+              prev !== 'ABSENT' &&
+              prev !== 'CANDIDATE'
+            ) {
+              void onLocalClear(key);
+            }
           }
-          void snaps;
         }
         localMs = performance.now() - tLocal0;
       }
@@ -573,7 +726,16 @@ export function CameraPage() {
 
     rafRef.current = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [running, firstTap, previewCorner, scheduleGemini, emitMetrics, fps, timing.totalMs]);
+  }, [
+    running,
+    firstTap,
+    previewCorner,
+    scheduleIdentify,
+    onLocalClear,
+    emitMetrics,
+    fps,
+    timing.totalMs,
+  ]);
 
   function canvasPointFromClient(
     el: HTMLCanvasElement,
@@ -614,9 +776,18 @@ export function CameraPage() {
     else setStepIndex(ZONE_ORDER.length);
   }
 
+  const visionAiLabel =
+    providerInfo.vision === 'QUOTA'
+      ? 'QUOTA LIMIT'
+      : analyzing
+        ? 'ANALYSING'
+        : providerInfo.vision === 'ONLINE'
+          ? 'READY'
+          : 'OFFLINE';
+
   return (
     <div className="camera-shell">
-      <h1>CAMERA · GEMINI</h1>
+      <h1>CAMERA · LOCAL + GEMINI</h1>
       <div style={{ textAlign: 'center' }}>
         <span className={`status-pill ${connected ? 'ok' : 'bad'}`}>
           {sessionId.toUpperCase()}
@@ -625,10 +796,10 @@ export function CameraPage() {
           {locked ? 'LOCK' : 'SETUP'}
         </span>
         <span
-          className={`status-pill ${providerInfo.hasKey ? 'ok' : 'bad'}`}
+          className={`status-pill ${providerInfo.vision === 'ONLINE' ? 'ok' : 'bad'}`}
           style={{ marginLeft: 8 }}
         >
-          {providerInfo.model}
+          {providerInfo.vision}
         </span>
       </div>
 
@@ -670,64 +841,50 @@ export function CameraPage() {
         {stepHelp}
       </p>
 
-      <div className="presence-board">
+      {/* Pipeline panel */}
+      <div className="diag-panel">
+        <div className="diag-row">
+          <span>CAMERA</span>
+          <strong className={frameOk ? 'ok' : 'bad'}>
+            {frameOk ? `ONLINE · ${fps || '—'} FPS` : '…'}
+          </strong>
+        </div>
         {ZONE_ORDER.map((key) => {
           const u = zoneUi[key];
           return (
-            <div
-              key={key}
-              className={`presence-card ${u?.cards && u.cards !== 'EMPTY' ? 'present' : 'absent'}`}
-            >
-              <div className="presence-title">{ZONE_LABEL[key]}</div>
-              <div className="presence-state">
-                {analyzing === key ? '…' : u?.cards || 'EMPTY'}
-              </div>
-              <div className="presence-meta">
-                {u?.local || '—'}
-                {u ? ` · ${u.status} ${Math.round((u.conf || 0) * 100)}%` : ''}
-              </div>
+            <div className="diag-row" key={key}>
+              <span>{ZONE_LABEL[key]}</span>
+              <strong>
+                {analyzing === key
+                  ? 'ANALYSING…'
+                  : u
+                    ? `${phaseLabel(u.phase)} · ${u.cards}`
+                    : 'EMPTY'}
+              </strong>
             </div>
           );
         })}
-      </div>
-
-      {/* EXACT image sent to Gemini */}
-      <div className="gemini-sent">
-        <div className="crop-label">
-          IMAGE ENVOYÉE {sentPreview ? `(${ZONE_LABEL[sentPreview.zone]})` : ''}
-        </div>
-        {sentPreview ? (
-          <>
-            <img
-              src={sentPreview.dataUrl}
-              alt="crop envoyé à Gemini"
-              className="gemini-sent-img"
-            />
-            <div className="presence-meta">
-              {sentPreview.width}×{sentPreview.height} · JPEG · {sentPreview.bytes} bytes
-            </div>
-          </>
-        ) : (
-          <div className="presence-meta">Aucune requête encore — pose une carte ou TEST GEMINI</div>
-        )}
-      </div>
-
-      <div className="diag-panel">
         <div className="diag-row">
-          <span>VISION</span>
-          <strong className={providerInfo.vision === 'ONLINE' ? 'ok' : 'bad'}>
-            {providerInfo.vision}
+          <span>VISION AI</span>
+          <strong
+            className={
+              providerInfo.vision === 'QUOTA'
+                ? 'bad'
+                : providerInfo.vision === 'ONLINE'
+                  ? 'ok'
+                  : 'bad'
+            }
+          >
+            {visionAiLabel}
           </strong>
+        </div>
+        <div className="diag-row">
+          <span>LIVE ID</span>
+          <strong className={liveId ? 'ok' : undefined}>{liveId ? 'ON' : 'OFF'}</strong>
         </div>
         <div className="diag-row">
           <span>MODEL</span>
           <strong>{providerInfo.model}</strong>
-        </div>
-        <div className="diag-row">
-          <span>MODEL STATUS</span>
-          <strong className={providerInfo.modelStatus === 'AVAILABLE' ? 'ok' : 'bad'}>
-            {providerInfo.modelStatus}
-          </strong>
         </div>
         <div className="diag-row">
           <span>HTTP</span>
@@ -736,8 +893,12 @@ export function CameraPage() {
           </strong>
         </div>
         <div className="diag-row">
-          <span>FPS</span>
-          <strong>{fps || '—'}</strong>
+          <span>API CALLS</span>
+          <strong>{apiCalls}</strong>
+        </div>
+        <div className="diag-row">
+          <span>LAST EVENT</span>
+          <strong>{lastEvent}</strong>
         </div>
         <div className="diag-row">
           <span>LOCAL</span>
@@ -754,18 +915,8 @@ export function CameraPage() {
         <div className="diag-row">
           <span>TOTAL LATENCY</span>
           <strong>
-            {timing.totalMs
-              ? `${(timing.totalMs / 1000).toFixed(3)} s`
-              : '—'}
+            {timing.totalMs ? `${(timing.totalMs / 1000).toFixed(3)} s` : '—'}
           </strong>
-        </div>
-        <div className="diag-row">
-          <span>API CALLS</span>
-          <strong>{apiCalls}</strong>
-        </div>
-        <div className="diag-row">
-          <span>FRAME</span>
-          <strong className={frameOk ? 'ok' : 'bad'}>{frameOk ? 'OK' : 'NOIR'}</strong>
         </div>
         <div className="diag-row">
           <span>KEY</span>
@@ -773,6 +924,50 @@ export function CameraPage() {
             {providerInfo.hasKey ? 'OK' : 'MISSING'}
           </strong>
         </div>
+      </div>
+
+      <div className="presence-board">
+        {ZONE_ORDER.map((key) => {
+          const u = zoneUi[key];
+          const present = u && u.phase !== 'ABSENT' && u.phase !== 'EMPTY';
+          return (
+            <div
+              key={key}
+              className={`presence-card ${present ? 'present' : 'absent'}`}
+            >
+              <div className="presence-title">{ZONE_LABEL[key]}</div>
+              <div className="presence-state">
+                {analyzing === key ? '…' : u?.cards || 'EMPTY'}
+              </div>
+              <div className="presence-meta">
+                {u ? phaseLabel(u.phase) : 'EMPTY'}
+                {u?.conf ? ` · ${Math.round(u.conf * 100)}%` : ''}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="gemini-sent">
+        <div className="crop-label">
+          IMAGE ENVOYÉE {sentPreview ? `(${ZONE_LABEL[sentPreview.zone]})` : ''}
+        </div>
+        {sentPreview ? (
+          <>
+            <img
+              src={sentPreview.dataUrl}
+              alt="crop envoyé à Gemini"
+              className="gemini-sent-img"
+            />
+            <div className="presence-meta">
+              {sentPreview.width}×{sentPreview.height} · JPEG · {sentPreview.bytes} bytes
+            </div>
+          </>
+        ) : (
+          <div className="presence-meta">
+            Aucune requête — TEST GEMINI ou Live ID + pose carte
+          </div>
+        )}
       </div>
 
       <p style={{ margin: 0, fontSize: '0.85rem' }}>{diag}</p>
@@ -816,6 +1011,31 @@ export function CameraPage() {
         {locked && (
           <button
             className="btn"
+            disabled={providerInfo.vision === 'QUOTA'}
+            onClick={() => {
+              if (providerInfo.vision === 'QUOTA') {
+                setDiag('Quota ouvert — Live ID impossible');
+                return;
+              }
+              setLiveId((v) => {
+                const next = !v;
+                liveIdRef.current = next;
+                pushLog(`LIVE ID ${next ? 'ON' : 'OFF'}`);
+                setDiag(
+                  next
+                    ? 'Live ID ON — 1 Gemini par nouvelle présence'
+                    : 'Live ID OFF — présence seule + TEST manuel',
+                );
+                return next;
+              });
+            }}
+          >
+            {liveId ? 'LIVE ID ON' : 'LIVE ID OFF'}
+          </button>
+        )}
+        {locked && (
+          <button
+            className="btn"
             onClick={() => {
               const canvas = canvasRef.current;
               const video = videoRef.current;
@@ -831,8 +1051,8 @@ export function CameraPage() {
                   rect: zones[z]!,
                 })),
               );
-              anchorLuma.current = {};
-              armed.current = {};
+              idRequested.current = {};
+              prevPhase.current = {};
               setDiag('Baseline vide OK');
             }}
           >
@@ -846,8 +1066,8 @@ export function CameraPage() {
             presenceRef.current.clear();
             setZones({});
             setStepIndex(0);
-            anchorLuma.current = {};
-            armed.current = {};
+            idRequested.current = {};
+            prevPhase.current = {};
             try {
               localStorage.removeItem(storageKey(sessionId));
             } catch {
@@ -859,6 +1079,12 @@ export function CameraPage() {
         </button>
       </div>
 
+      {providerInfo.vision === 'QUOTA' && (
+        <p style={{ color: '#c45c5c', fontSize: '0.85rem' }}>
+          GEMINI QUOTA EXCEEDED — caméra + présence locales OK. Card ID = UNKNOWN jusqu’au
+          reset quota. Ne pas spam TEST GEMINI.
+        </p>
+      )}
       {!providerInfo.hasKey && (
         <p style={{ color: '#c45c5c', fontSize: '0.85rem' }}>
           Ajoute <code>GEMINI_API_KEY</code> dans Render → Environment.

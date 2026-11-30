@@ -94,6 +94,55 @@ app.post('/api/vision/reset/:sessionId', (req, res) => {
   res.json({ ok: true });
 });
 
+/**
+ * Local card removal — OpenCV detected ABSENT. Zero Gemini calls.
+ */
+app.post('/api/vision/clear-zone', (req, res) => {
+  try {
+    const body = req.body as { sessionId?: string; zone?: VisionZoneKey };
+    if (!body?.sessionId || !body?.zone) {
+      res.status(400).json({ error: 'sessionId, zone required' });
+      return;
+    }
+    const zone = body.zone;
+    if (!['DEALER', 'PLAYER_1', 'PLAYER_2', 'PLAYER_3'].includes(zone)) {
+      res.status(400).json({ error: 'invalid zone' });
+      return;
+    }
+    const out = visionService.clearZone(body.sessionId, zone);
+    const session = store.get(body.sessionId);
+    if (session && out.events.length) {
+      for (const ev of out.events) {
+        if (ev.type === 'CARD_REMOVED') {
+          store.logEvent(session.id, 'VISION_CARD_REMOVED', { ...ev, local: true });
+        }
+      }
+      store.persistState(session);
+      io.to(room(session.id)).emit('GAME_STATE', {
+        eventId: createEventId(),
+        timestamp: Date.now(),
+        sessionId: session.id,
+        type: 'GAME_STATE',
+        state: session.engine.getState(),
+      });
+    }
+    const sid = body.sessionId.toUpperCase();
+    io.to(room(sid)).emit('VISION_STATE', {
+      eventId: createEventId(),
+      timestamp: Date.now(),
+      type: 'VISION_STATE',
+      ...out.state,
+      sessionId: sid,
+      events: out.events,
+      localClear: true,
+    });
+    res.json(out);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message });
+  }
+});
+
 app.post('/api/sessions', (req, res) => {
   const body = req.body as CreateSessionRequest;
   if (!body?.playerCount || !body.players?.length) {
@@ -200,7 +249,11 @@ app.post('/api/vision/analyze', async (req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[vision/analyze]', message);
-    res.status(502).json({ error: message });
+    const quota = /QUOTA_EXCEEDED|HTTP 429/i.test(message);
+    res.status(quota ? 429 : 502).json({
+      error: message,
+      quotaExceeded: quota,
+    });
   }
 });
 

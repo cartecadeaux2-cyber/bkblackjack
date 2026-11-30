@@ -28,6 +28,10 @@ services:
         value: gemini-3.8-flash
       - key: VISION_MODEL
         value: gemini-3.8-flash
+      - key: GEMINI_COOLDOWN_MS
+        value: "3000"
+      - key: GEMINI_QUOTA_COOLDOWN_MS
+        value: "300000"
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY

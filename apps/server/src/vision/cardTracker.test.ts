@@ -92,6 +92,25 @@ describe('CardTracker temporal confirm', () => {
       }),
     ).toEqual([]);
   });
+
+  it('clearZone emits CARD_REMOVED without new ingest', () => {
+    const t = new CardTracker('ABC', { confirmHits: 1, minConfidence: 0.5 });
+    t.ingest({
+      zone: 'PLAYER_1',
+      status: 'cards',
+      cards: [card('AH')],
+      confidence: 0.95,
+      provider: 't',
+      model: 't',
+      latencyMs: 1,
+    });
+    const ev = t.clearZone('PLAYER_1');
+    expect(ev).toEqual([
+      expect.objectContaining({ type: 'CARD_REMOVED', card: expect.objectContaining({ code: 'AH' }) }),
+    ]);
+    expect(t.getState().zones.PLAYER_1.cards).toEqual([]);
+    expect(t.clearZone('PLAYER_1')).toEqual([]);
+  });
 });
 
 describe('zoneSignature', () => {

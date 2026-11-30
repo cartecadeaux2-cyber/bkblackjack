@@ -9,8 +9,9 @@ export class GeminiVisionProvider implements VisionProvider {
   readonly name = 'gemini';
   readonly model: string;
   private apiKey: string;
-  /** Set false after failed probe or 404 so we stop hammering. */
+  /** Set false after failed probe / 404 / 429 so we stop hammering. */
   private online = true;
+  private quotaExceeded = false;
   private lastError = '';
 
   constructor(apiKey: string, model?: string) {
@@ -19,12 +20,24 @@ export class GeminiVisionProvider implements VisionProvider {
   }
 
   isReady(): boolean {
-    return Boolean(this.apiKey) && this.online;
+    return Boolean(this.apiKey) && this.online && !this.quotaExceeded;
+  }
+
+  isQuotaExceeded(): boolean {
+    return this.quotaExceeded;
   }
 
   setOnline(online: boolean, detail = ''): void {
     this.online = online;
     this.lastError = detail;
+  }
+
+  setQuotaExceeded(exceeded: boolean, detail = ''): void {
+    this.quotaExceeded = exceeded;
+    if (exceeded) {
+      this.online = false;
+      this.lastError = detail || 'GEMINI_QUOTA_EXCEEDED';
+    }
   }
 
   getLastError(): string {
@@ -37,6 +50,11 @@ export class GeminiVisionProvider implements VisionProvider {
     zone: VisionZoneKey,
   ) {
     if (!this.apiKey) throw new Error('GEMINI_API_KEY missing');
+    if (this.quotaExceeded) {
+      throw new Error(
+        `GEMINI_QUOTA_EXCEEDED — circuit open, no API calls. ${this.lastError}`,
+      );
+    }
     if (!this.online) {
       throw new Error(
         `VISION OFFLINE — model ${this.model} unavailable${this.lastError ? `: ${this.lastError}` : ''}`,
@@ -79,6 +97,11 @@ export class GeminiVisionProvider implements VisionProvider {
 
     if (!res.ok) {
       if (res.status === 404) {
+        this.online = false;
+        this.lastError = errText.slice(0, 280);
+      }
+      if (res.status === 429) {
+        this.quotaExceeded = true;
         this.online = false;
         this.lastError = errText.slice(0, 280);
       }

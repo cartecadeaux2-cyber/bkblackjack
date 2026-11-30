@@ -6,6 +6,7 @@ import type {
   CardTrackEvent,
   SessionVisionState,
   VisionAnalyzeRequest,
+  VisionZoneKey,
   VisionZoneResult,
 } from './types.js';
 
@@ -16,8 +17,14 @@ export class VisionService {
   private providerName: string;
   private gemini: GeminiVisionProvider | null;
   private cooldowns = new Map<string, number>();
-  private cooldownMs = Number(process.env.VISION_COOLDOWN_MS || 800);
-  private modelStatus: 'AVAILABLE' | 'ERROR' | 'UNKNOWN' = 'UNKNOWN';
+  /** Per-zone cooldown after a successful/attempted call */
+  private cooldownMs = Number(
+    process.env.GEMINI_COOLDOWN_MS || process.env.VISION_COOLDOWN_MS || 3000,
+  );
+  /** How long the 429 circuit stays open (no retries) */
+  private quotaCooldownMs = Number(process.env.GEMINI_QUOTA_COOLDOWN_MS || 300_000);
+  private circuitOpenUntil = 0;
+  private modelStatus: 'AVAILABLE' | 'ERROR' | 'QUOTA' | 'UNKNOWN' = 'UNKNOWN';
   private modelDetail = '';
   private probed = false;
 
@@ -36,6 +43,7 @@ export class VisionService {
 
     console.log('========== GEMINI PROVIDER ==========');
     console.log(`MODEL: ${model}`);
+    console.log(`COOLDOWN_MS: ${this.cooldownMs}`);
 
     if ((process.env.VISION_PROVIDER || 'gemini').toLowerCase() !== 'gemini' && !key) {
       this.modelStatus = 'UNKNOWN';
@@ -68,22 +76,55 @@ export class VisionService {
     console.log('====================================');
   }
 
+  private refreshCircuit(): void {
+    if (this.circuitOpenUntil > 0 && Date.now() >= this.circuitOpenUntil) {
+      this.circuitOpenUntil = 0;
+      if (this.modelStatus === 'QUOTA') {
+        this.modelStatus = 'AVAILABLE';
+        this.modelDetail = 'quota circuit reset — try carefully';
+        this.gemini?.setQuotaExceeded(false);
+        this.gemini?.setOnline(true, '');
+        console.log('[vision] GEMINI circuit CLOSED — quota cooldown elapsed');
+      }
+    }
+  }
+
+  private openQuotaCircuit(detail: string): void {
+    this.modelStatus = 'QUOTA';
+    this.modelDetail = detail.slice(0, 280);
+    this.circuitOpenUntil = Date.now() + this.quotaCooldownMs;
+    this.gemini?.setQuotaExceeded(true, this.modelDetail);
+    console.warn(
+      `[vision] GEMINI_QUOTA_EXCEEDED — circuit OPEN for ${this.quotaCooldownMs}ms. No further API calls.`,
+    );
+  }
+
   status() {
+    this.refreshCircuit();
     const model = this.primary.model || resolveGeminiModel();
+    const quotaBlocked =
+      this.modelStatus === 'QUOTA' || Boolean(this.gemini?.isQuotaExceeded());
     const online =
-      this.primary.name === 'gemini'
+      !quotaBlocked &&
+      (this.primary.name === 'gemini'
         ? this.modelStatus === 'AVAILABLE' && this.primary.isReady()
-        : this.primary.isReady();
+        : this.primary.isReady());
 
     return {
       ready: online,
       online,
-      vision: online ? 'ONLINE' : 'OFFLINE',
+      vision: quotaBlocked ? 'QUOTA' : online ? 'ONLINE' : 'OFFLINE',
+      quotaExceeded: quotaBlocked,
+      circuitOpenUntil: this.circuitOpenUntil || null,
+      circuitRemainingMs: this.circuitOpenUntil
+        ? Math.max(0, this.circuitOpenUntil - Date.now())
+        : 0,
       provider: this.primary.name,
       model,
       modelStatus: this.modelStatus,
       modelDetail: this.modelDetail,
       probed: this.probed,
+      cooldownMs: this.cooldownMs,
       fallback: this.fallback?.name ?? null,
       fallbackReady: this.fallback?.isReady() ?? false,
       envProvider: process.env.VISION_PROVIDER || 'gemini',
@@ -104,6 +145,16 @@ export class VisionService {
     this.trackers.reset(sessionId);
   }
 
+  /** Local card removal — zero Gemini calls. */
+  clearZone(
+    sessionId: string,
+    zone: VisionZoneKey,
+  ): { events: CardTrackEvent[]; state: SessionVisionState } {
+    const tracker = this.trackers.get(sessionId);
+    const events = tracker.clearZone(zone);
+    return { events, state: tracker.getState() };
+  }
+
   async analyze(
     req: VisionAnalyzeRequest,
   ): Promise<{
@@ -113,6 +164,14 @@ export class VisionService {
     skipped?: boolean;
     reason?: string;
   }> {
+    this.refreshCircuit();
+
+    if (this.modelStatus === 'QUOTA' || this.gemini?.isQuotaExceeded()) {
+      throw new Error(
+        `GEMINI_QUOTA_EXCEEDED — circuit open ${Math.ceil((this.circuitOpenUntil - Date.now()) / 1000)}s remaining. ${this.modelDetail}`,
+      );
+    }
+
     if (
       this.primary.name === 'gemini' &&
       this.modelStatus === 'ERROR' &&
@@ -144,6 +203,9 @@ export class VisionService {
       };
     }
 
+    // Reserve cooldown slot BEFORE the call so parallel clients cannot stampede
+    this.cooldowns.set(key, Date.now());
+
     const mime = req.mimeType || 'image/jpeg';
     const t0 = Date.now();
     let partial: Omit<VisionZoneResult, 'zone' | 'latencyMs'>;
@@ -157,7 +219,10 @@ export class VisionService {
         this.modelDetail = msg.slice(0, 280);
         this.gemini?.setOnline(false, this.modelDetail);
       }
-      if (this.fallback?.isReady()) {
+      if (/HTTP 429|QUOTA_EXCEEDED|quota/i.test(msg)) {
+        this.openQuotaCircuit(msg);
+      }
+      if (this.fallback?.isReady() && !/429|QUOTA/i.test(msg)) {
         console.warn('[vision] primary failed, fallback', err);
         partial = await this.fallback.analyzeZoneCrop(
           req.imageBase64,
@@ -175,7 +240,6 @@ export class VisionService {
       latencyMs: Date.now() - t0,
     };
 
-    this.cooldowns.set(key, Date.now());
     const tracker = this.trackers.get(req.sessionId);
     tracker.setProviderMeta(result.provider, result.model, true);
     const events = tracker.ingest(result);

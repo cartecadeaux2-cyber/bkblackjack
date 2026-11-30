@@ -58,13 +58,29 @@ export async function fetchVisionStatus() {
   return res.json() as Promise<{
     ready: boolean;
     online?: boolean;
-    vision?: 'ONLINE' | 'OFFLINE';
+    vision?: 'ONLINE' | 'OFFLINE' | 'QUOTA';
+    quotaExceeded?: boolean;
+    circuitRemainingMs?: number;
     provider: string;
     model: string;
-    modelStatus?: 'AVAILABLE' | 'ERROR' | 'UNKNOWN';
+    modelStatus?: 'AVAILABLE' | 'ERROR' | 'QUOTA' | 'UNKNOWN';
     modelDetail?: string;
+    cooldownMs?: number;
     hasGeminiKey: boolean;
     hasOpenAIKey: boolean;
+  }>;
+}
+
+/** Local presence cleared — no Gemini. */
+export async function clearVisionZone(sessionId: string, zone: VisionZoneKey) {
+  const res = await fetch(`${CONFIG.apiUrl}/api/vision/clear-zone`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, zone }),
+  });
+  return res.json() as Promise<{
+    events: Array<{ type: string; zone: string }>;
+    state: VisionAnalyzeResponse['state'];
   }>;
 }
 
@@ -81,14 +97,19 @@ export async function analyzeZoneCrop(
     body: JSON.stringify({ sessionId, zone, imageBase64, mimeType }),
     signal,
   });
-  const json = (await res.json()) as VisionAnalyzeResponse & { error?: string };
+  const json = (await res.json()) as VisionAnalyzeResponse & {
+    error?: string;
+    quotaExceeded?: boolean;
+  };
   if (!res.ok) {
     const err = new Error(json.error || `HTTP ${res.status}`) as Error & {
       httpStatus?: number;
       body?: unknown;
+      quotaExceeded?: boolean;
     };
     err.httpStatus = res.status;
     err.body = json;
+    err.quotaExceeded = Boolean(json.quotaExceeded || res.status === 429);
     throw err;
   }
   return json;

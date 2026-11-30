@@ -76,6 +76,23 @@ export class CardTracker {
   }
 
   /**
+   * Local presence cleared (card removed) — no Gemini call.
+   * Emits CARD_REMOVED for any committed cards in the zone.
+   */
+  clearZone(zone: VisionZoneKey): CardTrackEvent[] {
+    this.pending.delete(zone);
+    const before = this.committed.get(zone) ?? emptyZone(zone);
+    if (before.cards.length === 0 && before.status === 'empty') {
+      return [];
+    }
+    const after = emptyZone(zone);
+    const events = diffHands(before, after);
+    this.committed.set(zone, after);
+    this.lastAnalysis = `${zone} → empty [local clear]`;
+    return events;
+  }
+
+  /**
    * Ingest one Vision AI reading. Returns committed diff events only when stable.
    */
   ingest(result: VisionZoneResult): CardTrackEvent[] {
