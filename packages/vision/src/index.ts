@@ -9,5 +9,6 @@ export {
 export * from './zonePresence.js';
 export * from './markerDetector.js';
 export * from './classifier.js';
+export * from './cardRecognizer.js';
 export * from './tracker.js';
 export * from './pipeline.js';

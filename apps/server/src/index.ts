@@ -252,6 +252,50 @@ app.post('/api/debug/add-card', (req, res) => {
 });
 
 /**
+ * Local (or any) recognizer committed a card — same path as Gemini inject.
+ * POST { sessionId, zone, card: { rank, suit } | "QD", confidence?, source? }
+ */
+app.post('/api/vision/card-identified', (req, res) => {
+  try {
+    const body = req.body as {
+      sessionId?: string;
+      zone?: ZoneId;
+      card?: PlayingCard | string;
+      confidence?: number;
+      source?: 'TEST' | 'GEMINI' | 'VISION' | 'MANUAL';
+    };
+    if (!body?.sessionId || !body?.zone || body.card == null) {
+      res.status(400).json({ error: 'sessionId, zone, card required' });
+      return;
+    }
+    const card = parseCardInput(body.card);
+    if (!card) {
+      res.status(400).json({ error: 'invalid card' });
+      return;
+    }
+    if (!['DEALER', 'PLAYER_1', 'PLAYER_2', 'PLAYER_3'].includes(body.zone)) {
+      res.status(400).json({ error: 'invalid zone' });
+      return;
+    }
+    console.log(
+      `[CARD_IDENTIFIED] ${body.zone} ${card.rank}${card.suit} conf=${body.confidence ?? '?'} src=${body.source || 'VISION'}`,
+    );
+    const out = addDetectedCard(
+      store,
+      io,
+      body.sessionId,
+      body.zone,
+      card,
+      body.source || 'VISION',
+    );
+    res.status(out.ok ? 200 : 409).json(out);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
  * Analyze one zone crop with Vision AI (Gemini/OpenAI).
  * Client must only call when local change detection fires — not every frame.
  */

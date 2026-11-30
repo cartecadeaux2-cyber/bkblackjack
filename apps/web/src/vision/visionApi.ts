@@ -76,6 +76,29 @@ export async function fetchVisionStatus() {
   }>;
 }
 
+/** Commit an identified card to the game engine (local or Gemini). */
+export async function submitCardIdentified(
+  sessionId: string,
+  zone: VisionZoneKey,
+  card: { rank: string; suit: string } | string,
+  confidence?: number,
+  source: 'VISION' | 'GEMINI' | 'MANUAL' = 'VISION',
+) {
+  const res = await fetch(`${CONFIG.apiUrl}/api/vision/card-identified`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, zone, card, confidence, source }),
+  });
+  const json = await res.json();
+  return { httpStatus: res.status, ...json } as {
+    httpStatus: number;
+    ok: boolean;
+    reason?: string;
+    pipeline?: string[];
+    error?: string;
+  };
+}
+
 /** Local presence cleared — no Gemini. */
 export async function clearVisionZone(sessionId: string, zone: VisionZoneKey) {
   const res = await fetch(`${CONFIG.apiUrl}/api/vision/clear-zone`, {

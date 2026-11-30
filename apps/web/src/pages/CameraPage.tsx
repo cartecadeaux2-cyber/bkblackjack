@@ -4,6 +4,10 @@ import type { ZoneId } from '@bk/shared';
 import {
   VisionPipeline,
   ZonePresenceTracker,
+  LocalCardRecognizer,
+  IdentificationStabilizer,
+  canvasRectToImageData,
+  extractRectifiedCard,
   normalizeRect,
   type Point2D,
   type PresencePhase,
@@ -16,6 +20,7 @@ import {
   clearVisionZone,
   cropDiffScore,
   fetchVisionStatus,
+  submitCardIdentified,
   type VisionZoneKey,
 } from '../vision/visionApi';
 
@@ -74,6 +79,8 @@ export function CameraPage() {
       clearFrames: 5,
     }),
   );
+  const localRecRef = useRef(new LocalCardRecognizer(0.5));
+  const idStabRef = useRef(new IdentificationStabilizer(2, 0.5));
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const phaseRef = useRef<AppPhase>('SETUP');
   const idRequested = useRef<Partial<Record<ZoneKey, boolean>>>({});
@@ -98,7 +105,8 @@ export function CameraPage() {
   const [zoneUi, setZoneUi] = useState<Partial<Record<ZoneKey, ZoneUi>>>({});
   const [analyzing, setAnalyzing] = useState<ZoneKey | null>(null);
   const [fps, setFps] = useState(0);
-  const [visionOk, setVisionOk] = useState(false);
+  const [localVisionOk, setLocalVisionOk] = useState(true);
+  const [geminiOk, setGeminiOk] = useState(false);
 
   const { connected, emitCalibration, emitMetrics, emitDealer } = useSessionSocket(
     sessionId.toUpperCase(),
@@ -119,14 +127,17 @@ export function CameraPage() {
 
   useEffect(() => {
     pipelineRef.current = new VisionPipeline();
+    setLocalVisionOk(true);
     void fetchVisionStatus()
       .then((s) => {
         const quota = Boolean(s.quotaExceeded || s.vision === 'QUOTA' || s.modelStatus === 'QUOTA');
         quotaRef.current = quota;
-        setVisionOk(!quota && Boolean(s.online ?? s.ready) && Boolean(s.hasGeminiKey));
-        if (quota) setDiag('Vision quota — identification indisponible');
+        const gemini =
+          !quota && Boolean(s.online ?? s.ready) && Boolean(s.hasGeminiKey);
+        setGeminiOk(gemini);
+        if (quota) setDiag('Gemini indisponible — recognition locale active');
       })
-      .catch(() => setVisionOk(false));
+      .catch(() => setGeminiOk(false));
 
     try {
       const raw = localStorage.getItem(storageKey(sessionId));
@@ -297,100 +308,136 @@ export function CameraPage() {
       const canvas = canvasRef.current;
       const rect = zonesRef.current[zone];
       if (!canvas || !rect) return;
-      if (quotaRef.current) {
-        // Real card present, but ID unavailable — never invent a rank
-        setZoneUi((p) => ({
-          ...p,
-          [zone]: {
-            phase: 'PRESENT',
-            label: 'CARD PRESENT',
-            cards: 'IDENTITY_UNAVAILABLE',
-          },
-        }));
-        return;
-      }
       if (globalInFlight.current) return;
 
-      abortRef.current[zone]?.abort();
-      const ac = new AbortController();
-      abortRef.current[zone] = ac;
       const seq = (inFlight.current[zone] ?? 0) + 1;
       inFlight.current[zone] = seq;
       globalInFlight.current = true;
       idRequested.current[zone] = true;
       setAnalyzing(zone);
+      setZoneUi((p) => ({
+        ...p,
+        [zone]: {
+          phase: 'PRESENT',
+          label: 'IDENTIFYING',
+          cards: p[zone]?.cards === 'EMPTY' ? '…' : p[zone]?.cards || '…',
+        },
+      }));
 
-      const packet = buildCropPacket(canvas, rect);
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
       try {
-        const out = await analyzeZoneCrop(
-          sessionId.toUpperCase(),
-          zone,
-          packet.base64,
-          'image/jpeg',
-          ac.signal,
-        );
-        if (inFlight.current[zone] !== seq) return;
-        if (out.skipped) {
-          idRequested.current[zone] = false;
-          return;
+        // --- LOCAL FIRST (2–3 samples) — never invent ---
+        let committedCode: string | null = null;
+        let committedConf = 0;
+        let lastLocalLabel = 'IDENTITY_UNKNOWN';
+
+        for (let sample = 0; sample < 3; sample++) {
+          if (inFlight.current[zone] !== seq) return;
+          const zoneImg = canvasRectToImageData(canvas, rect);
+          const cardImg = extractRectifiedCard(zoneImg);
+          const local = localRecRef.current.recognize(cardImg);
+
+          if (local.status === 'identified' && local.code) {
+            lastLocalLabel = local.code;
+            const stab = idStabRef.current.push(zone, local);
+            if (stab.committed && stab.code) {
+              committedCode = stab.code;
+              committedConf = stab.confidence;
+              break;
+            }
+          }
+          if (sample < 2) await sleep(80);
+        }
+
+        // --- Gemini fallback only if local failed AND provider available ---
+        let alreadyInjected = false;
+        if (!committedCode && !quotaRef.current && geminiOk) {
+          try {
+            const packet = buildCropPacket(canvas, rect);
+            const out = await analyzeZoneCrop(
+              sessionId.toUpperCase(),
+              zone,
+              packet.base64,
+              'image/jpeg',
+            );
+            const c0 = out.result.cards[0];
+            if (c0?.code) {
+              committedCode = c0.code;
+              committedConf = c0.confidence || out.result.confidence || 0.7;
+            }
+            alreadyInjected = Boolean(out.injectResults?.some((i) => i.ok));
+          } catch (e) {
+            const msg = String((e as Error).message || e);
+            if (/429|QUOTA|503/i.test(msg)) {
+              quotaRef.current = true;
+              setGeminiOk(false);
+            }
+            // Game continues with local / UNKNOWN — never crash
+          }
         }
 
         const { luma } = cropDiffScore(canvas, rect, null);
         lastIdLuma.current[zone] = luma;
 
-        const codes = out.result.cards.map((c) => c.code);
-        const cardsLabel = codes.join(' ') || 'IDENTITY_UNKNOWN';
-        const unclear =
-          out.result.status === 'unclear' ||
-          (out.result.status === 'empty' && codes.length === 0);
+        if (committedCode) {
+          const pretty = committedCode.replace(/S$/, '♠').replace(/H$/, '♥').replace(/D$/, '♦').replace(/C$/, '♣');
+          setZoneUi((p) => ({
+            ...p,
+            [zone]: {
+              phase: 'PRESENT',
+              label: 'IDENTIFIED',
+              cards: `${pretty} ${Math.round(committedConf * 100)}%`,
+            },
+          }));
 
-        setZoneUi((p) => ({
-          ...p,
-          [zone]: {
-            phase: 'PRESENT',
-            label: unclear && !codes.length ? 'CARD PRESENT' : 'CARD DETECTED',
-            cards: unclear && !codes.length ? 'IDENTITY_UNKNOWN' : cardsLabel,
-          },
-        }));
-
-        // If unclear but present, allow a later retry on visual change
-        if (unclear && !codes.length) {
-          idRequested.current[zone] = false;
+          if (!alreadyInjected) {
+            const m = committedCode.match(/^(10|[A2-9JQK])([SHDC])$/);
+            if (m) {
+              const suitMap = {
+                S: 'SPADES',
+                H: 'HEARTS',
+                D: 'DIAMONDS',
+                C: 'CLUBS',
+              } as const;
+              const submitted = await submitCardIdentified(
+                sessionId.toUpperCase(),
+                zone,
+                { rank: m[1], suit: suitMap[m[2] as keyof typeof suitMap] },
+                committedConf,
+                'VISION',
+              );
+              if (submitted.ok) {
+                setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
+              } else {
+                setDiag(
+                  `${ZONE_LABEL[zone]} ID ${pretty} mais moteur: ${submitted.reason || submitted.error}`,
+                );
+                idRequested.current[zone] = false;
+              }
+            }
+          } else {
+            setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
+          }
+        } else {
+          setZoneUi((p) => ({
+            ...p,
+            [zone]: {
+              phase: 'PRESENT',
+              label: 'CARD PRESENT',
+              cards: lastLocalLabel === 'IDENTITY_UNKNOWN' ? 'IDENTITY_UNKNOWN' : lastLocalLabel,
+            },
+          }));
+          idRequested.current[zone] = false; // allow retry on visual change
+          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT — identité en attente`);
         }
-
-        const injects = out.injectResults ?? [];
-        if (injects.some((i) => !i.ok)) {
-          setDiag(
-            `${ZONE_LABEL[zone]} ID OK mais moteur: ${injects.map((i) => i.reason).filter(Boolean).join('; ')}`,
-          );
-        } else if (codes.length) {
-          setDiag(`${ZONE_LABEL[zone]} → ${cardsLabel}`);
-        }
-      } catch (e) {
-        if ((e as Error).name === 'AbortError') return;
-        const msg = String((e as Error).message || e);
-        if (/429|QUOTA/i.test(msg)) {
-          quotaRef.current = true;
-          setVisionOk(false);
-        }
-        setZoneUi((p) => ({
-          ...p,
-          [zone]: {
-            phase: 'PRESENT',
-            label: 'CARD PRESENT',
-            cards: 'IDENTITY_UNKNOWN',
-          },
-        }));
-        idRequested.current[zone] = false;
-        setDiag(`Vision: ${msg.slice(0, 100)}`);
       } finally {
         globalInFlight.current = false;
         if (inFlight.current[zone] === seq) setAnalyzing(null);
       }
       void reason;
     },
-    [sessionId],
+    [sessionId, geminiOk],
   );
 
   const scheduleIdentify = useCallback(
@@ -413,6 +460,7 @@ export function CameraPage() {
       const t = debounceTimer.current[zone];
       if (t) window.clearTimeout(t);
       abortRef.current[zone]?.abort();
+      idStabRef.current.clearCommitted(zone);
       setZoneUi((p) => ({
         ...p,
         [zone]: { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' },
@@ -678,14 +726,18 @@ export function CameraPage() {
             {fps} FPS
           </span>
         )}
-        {!inGame && (
-          <span
-            className={`status-pill ${visionOk ? 'ok' : 'bad'}`}
-            style={{ marginLeft: 8 }}
-          >
-            VISION {visionOk ? 'OK' : '…'}
-          </span>
-        )}
+        <span
+          className={`status-pill ${localVisionOk ? 'ok' : 'bad'}`}
+          style={{ marginLeft: 8 }}
+        >
+          LOCAL {localVisionOk ? 'ONLINE' : 'OFF'}
+        </span>
+        <span
+          className={`status-pill ${geminiOk ? 'ok' : 'bad'}`}
+          style={{ marginLeft: 8 }}
+        >
+          GEMINI {geminiOk ? 'OK' : 'UNAVAILABLE'}
+        </span>
       </div>
 
       <div className="video-wrap">
