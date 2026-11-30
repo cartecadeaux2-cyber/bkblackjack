@@ -15,6 +15,7 @@ import {
 import { SessionStore } from './sessionStore.js';
 import { EventProcessor } from './eventProcessor.js';
 import { addDetectedCard } from './addDetectedCard.js';
+import { removeDetectedCard } from './removeDetectedCard.js';
 import { visionService } from './vision/visionService.js';
 import type { VisionAnalyzeRequest, VisionZoneKey } from './vision/types.js';
 import { letterToSuit } from './vision/types.js';
@@ -133,6 +134,8 @@ app.post('/api/vision/clear-zone', (req, res) => {
       return;
     }
     const out = visionService.clearZone(body.sessionId, zone);
+    // Zone physically empty → also clear that hand in the blackjack engine
+    const cleared = removeDetectedCard(store, io, body.sessionId, zone, null);
     const session = store.get(body.sessionId);
     if (session && out.events.length) {
       for (const ev of out.events) {
@@ -141,13 +144,6 @@ app.post('/api/vision/clear-zone', (req, res) => {
         }
       }
       store.persistState(session);
-      io.to(room(session.id)).emit('GAME_STATE', {
-        eventId: createEventId(),
-        timestamp: Date.now(),
-        sessionId: session.id,
-        type: 'GAME_STATE',
-        state: session.engine.getState(),
-      });
     }
     const sid = body.sessionId.toUpperCase();
     io.to(room(sid)).emit('VISION_STATE', {
@@ -158,8 +154,9 @@ app.post('/api/vision/clear-zone', (req, res) => {
       sessionId: sid,
       events: out.events,
       localClear: true,
+      engineCleared: cleared.ok,
     });
-    res.json(out);
+    res.json({ ...out, engineCleared: cleared.ok });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     res.status(500).json({ error: message });
@@ -255,6 +252,47 @@ app.post('/api/debug/add-card', (req, res) => {
  * Local (or any) recognizer committed a card — same path as Gemini inject.
  * POST { sessionId, zone, card: { rank, suit } | "QD", confidence?, source? }
  */
+/**
+ * Physical card instance left the zone (bbox gone) — remove one card from engine.
+ * POST { sessionId, zone, card?: { rank, suit } | "QH" }
+ */
+app.post('/api/vision/card-removed', (req, res) => {
+  try {
+    const body = req.body as {
+      sessionId?: string;
+      zone?: ZoneId;
+      card?: PlayingCard | string | null;
+    };
+    if (!body?.sessionId || !body?.zone) {
+      res.status(400).json({ error: 'sessionId, zone required' });
+      return;
+    }
+    if (!['DEALER', 'PLAYER_1', 'PLAYER_2', 'PLAYER_3'].includes(body.zone)) {
+      res.status(400).json({ error: 'invalid zone' });
+      return;
+    }
+    const card =
+      body.card == null || body.card === ''
+        ? null
+        : parseCardInput(body.card);
+    if (body.card != null && body.card !== '' && !card) {
+      res.status(400).json({ error: 'invalid card' });
+      return;
+    }
+    const out = removeDetectedCard(
+      store,
+      io,
+      body.sessionId,
+      body.zone,
+      card,
+    );
+    res.status(out.ok ? 200 : 409).json(out);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: message });
+  }
+});
+
 app.post('/api/vision/card-identified', (req, res) => {
   try {
     const body = req.body as {

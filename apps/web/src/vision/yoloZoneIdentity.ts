@@ -1,7 +1,11 @@
 import type { ZoneId } from '@bk/shared';
 import type { Rect } from '@bk/vision';
 import { YoloCardModel, prettyCardCode, type YoloCardHit } from './yoloCards';
-import { submitCardIdentified, type VisionZoneKey } from './visionApi';
+import {
+  removeDetectedCard,
+  submitCardIdentified,
+  type VisionZoneKey,
+} from './visionApi';
 
 type ZoneKey = VisionZoneKey;
 
@@ -259,13 +263,24 @@ export class YoloZoneIdentity {
         matched.add(inst.id);
       }
 
-      // Drop vanished vision instances (game hand untouched)
+      // Drop vanished instances — also remove from blackjack so re-place can re-add
+      const vanished = t.instances.filter(
+        (i) => i.missStreak >= this.cfg.removeAfterMisses,
+      );
       t.instances = t.instances.filter(
         (i) => i.missStreak < this.cfg.removeAfterMisses,
       );
+      for (const inst of vanished) {
+        if (inst.injected && inst.confirmedLabel) {
+          this.uninject(sessionId, zone, inst.confirmedLabel);
+        }
+      }
 
       let confirmedNew: string | null = null;
       let phaseChanged = false;
+      if (vanished.some((i) => i.injected && i.confirmedLabel)) {
+        phaseChanged = true;
+      }
 
       for (const inst of t.instances) {
         if (inst.confirmedLabel) continue;
@@ -396,22 +411,36 @@ export class YoloZoneIdentity {
     label: string,
     conf: number,
   ): void {
-    const m = label.match(/^(10|[A2-9JQK])([SHDC])$/);
-    if (!m) return;
-    const suitMap = {
-      S: 'SPADES',
-      H: 'HEARTS',
-      D: 'DIAMONDS',
-      C: 'CLUBS',
-    } as const;
+    const parsed = parseCode(label);
+    if (!parsed) return;
     void submitCardIdentified(
       sessionId.toUpperCase(),
       zone,
-      { rank: m[1], suit: suitMap[m[2] as keyof typeof suitMap] },
+      parsed,
       conf,
       'VISION',
     );
   }
+
+  private uninject(sessionId: string, zone: ZoneKey, label: string): void {
+    const parsed = parseCode(label);
+    if (!parsed) return;
+    void removeDetectedCard(sessionId.toUpperCase(), zone, parsed);
+  }
+}
+
+function parseCode(
+  label: string,
+): { rank: string; suit: 'SPADES' | 'HEARTS' | 'DIAMONDS' | 'CLUBS' } | null {
+  const m = label.match(/^(10|[A2-9JQK])([SHDC])$/);
+  if (!m) return null;
+  const suitMap = {
+    S: 'SPADES',
+    H: 'HEARTS',
+    D: 'DIAMONDS',
+    C: 'CLUBS',
+  } as const;
+  return { rank: m[1], suit: suitMap[m[2] as keyof typeof suitMap] };
 }
 
 function zoneLabel(z: ZoneKey): string {

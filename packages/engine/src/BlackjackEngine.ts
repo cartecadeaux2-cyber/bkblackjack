@@ -194,6 +194,139 @@ export class BlackjackEngine {
     return this.ignore(`Cards not accepted in phase ${this.state.phase}`);
   }
 
+  /**
+   * Physical card removed from a zone before end of round.
+   * If `card` is set, remove last matching instance; else clear the zone hand.
+   * Re-placing the card later will go through receiveCard again.
+   */
+  removePhysicalCard(
+    zone: ZoneId,
+    card?: PlayingCard | null,
+  ): EngineCommandResult {
+    if (
+      this.state.phase !== 'INITIAL_DEAL' &&
+      this.state.phase !== 'PLAYER_TURN' &&
+      this.state.phase !== 'DEALER_TURN'
+    ) {
+      return this.ignore(`Cannot remove cards in phase ${this.state.phase}`);
+    }
+
+    let removed = 0;
+
+    if (zone === 'DEALER') {
+      removed = this.spliceCards(this.state.dealer.cards, card);
+      if (removed && card) {
+        // clearing matching hole peek
+        if (
+          this.holePeek &&
+          this.holePeek.rank === card.rank &&
+          this.holePeek.suit === card.suit
+        ) {
+          this.holePeek = null;
+        }
+      }
+      if (removed && !card) {
+        this.holePeek = null;
+        this.state.dealer.holeRevealed = false;
+      }
+      this.state.dealer.total = computeHandTotal(this.state.dealer.cards);
+      if (!this.state.dealer.cards.length) {
+        this.state.dealer.status =
+          this.state.phase === 'INITIAL_DEAL' ? 'DEALING' : 'EMPTY';
+      }
+    } else {
+      const player = this.state.players.find((p) => p.zone === zone);
+      if (!player) return this.ignore(`No player for zone ${zone}`);
+      const hand =
+        player.hands.find((h) => h.id === this.state.activeHandId) ??
+        player.hands[0];
+      if (!hand) return this.ignore('No hand');
+      removed = this.spliceCards(hand.cards, card);
+      hand.total = computeHandTotal(hand.cards);
+      if (!hand.cards.length) {
+        hand.status =
+          this.state.phase === 'INITIAL_DEAL' ? 'DEALING' : 'EMPTY';
+      } else if (hand.total.isBust) {
+        hand.status = 'BUST';
+      } else if (hand.status === 'BUST') {
+        hand.status =
+          this.state.phase === 'PLAYER_TURN' &&
+          player.seat === this.state.activeSeat
+            ? 'ACTIVE'
+            : 'STANDING';
+      }
+      if (
+        this.state.phase === 'PLAYER_TURN' &&
+        player.seat === this.state.activeSeat &&
+        hand.id === this.state.activeHandId &&
+        hand.status === 'ACTIVE'
+      ) {
+        this.state.allowedActions = this.computeAllowedActions(player, hand);
+      }
+    }
+
+    if (!removed) {
+      return this.ignore('No matching card to remove');
+    }
+
+    if (this.state.phase === 'INITIAL_DEAL') {
+      this.state.dealOrderIndex = Math.max(
+        0,
+        this.state.dealOrderIndex - removed,
+      );
+      const expected = this.getExpectedDealTarget();
+      if (expected?.kind === 'player') {
+        const p = this.state.players.find((x) => x.seat === expected.seat)!;
+        this.touch(`Distribution — carte pour ${p.name}`);
+      } else if (expected?.kind === 'dealer') {
+        this.touch(
+          expected.hidden
+            ? 'Distribution — carte cachée banque'
+            : 'Distribution — carte banque',
+        );
+      } else {
+        this.touch('Distribution — continuez');
+      }
+    }
+
+    this.log(
+      'CARD',
+      card
+        ? `Removed ${formatCard(card)} from ${zone}`
+        : `Cleared cards from ${zone}`,
+    );
+    return this.ok();
+  }
+
+  /** Remove last match of `card`, or all cards if card is null/undefined. */
+  private spliceCards(
+    cards: CardValue[],
+    card?: PlayingCard | null,
+  ): number {
+    if (!card) {
+      const n = cards.length;
+      cards.length = 0;
+      return n;
+    }
+    for (let i = cards.length - 1; i >= 0; i--) {
+      const c = cards[i];
+      if (isPlayingCard(c) && c.rank === card.rank && c.suit === card.suit) {
+        cards.splice(i, 1);
+        return 1;
+      }
+    }
+    // Hole placeholder: if removing a peeked card that was stored as hidden
+    if (this.holePeek && this.holePeek.rank === card.rank && this.holePeek.suit === card.suit) {
+      const hi = cards.findIndex(isHidden);
+      if (hi >= 0) {
+        cards.splice(hi, 1);
+        this.holePeek = null;
+        return 1;
+      }
+    }
+    return 0;
+  }
+
   private receiveInitialDealCard(zone: ZoneId, card: CardValue): EngineCommandResult {
     const expected = this.getExpectedDealTarget();
     if (!expected) {

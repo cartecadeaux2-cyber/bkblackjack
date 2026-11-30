@@ -40,6 +40,20 @@ describe('BlackjackEngine — full flows', () => {
     expect(results[0].result).toBe('WIN');
   });
 
+  it('physical remove undoes card; re-add works during deal', () => {
+    const engine = new BlackjackEngine(cfg([{ seat: 1, name: 'Thomas' }]));
+    engine.startRound();
+    expect(engine.receiveCard('PLAYER_1', { rank: 'Q', suit: 'HEARTS' }).ok).toBe(true);
+    expect(engine.getState().players[0].hands[0].cards).toHaveLength(1);
+    expect(
+      engine.removePhysicalCard('PLAYER_1', { rank: 'Q', suit: 'HEARTS' }).ok,
+    ).toBe(true);
+    expect(engine.getState().players[0].hands[0].cards).toHaveLength(0);
+    expect(engine.getState().dealOrderIndex).toBe(0);
+    expect(engine.receiveCard('PLAYER_1', { rank: 'Q', suit: 'HEARTS' }).ok).toBe(true);
+    expect(engine.getState().players[0].hands[0].cards).toHaveLength(1);
+  });
+
   it('auto-reveals hole from peeked physical card on dealer turn', () => {
     const engine = new BlackjackEngine(
       cfg([{ seat: 1, name: 'Thomas' }], { dealerSoft17Rule: 'STAND' }),

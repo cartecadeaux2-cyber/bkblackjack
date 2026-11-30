@@ -99,7 +99,7 @@ export async function submitCardIdentified(
   };
 }
 
-/** Local presence cleared — no Gemini. */
+/** Local presence cleared — no Gemini. Also clears that zone's cards in the engine. */
 export async function clearVisionZone(sessionId: string, zone: VisionZoneKey) {
   const res = await fetch(`${CONFIG.apiUrl}/api/vision/clear-zone`, {
     method: 'POST',
@@ -109,7 +109,27 @@ export async function clearVisionZone(sessionId: string, zone: VisionZoneKey) {
   return res.json() as Promise<{
     events: Array<{ type: string; zone: string }>;
     state: VisionAnalyzeResponse['state'];
+    engineCleared?: boolean;
   }>;
+}
+
+/** One physical card instance left the zone — remove it from the blackjack hand. */
+export async function removeDetectedCard(
+  sessionId: string,
+  zone: VisionZoneKey,
+  card: { rank: string; suit: string } | string,
+) {
+  const res = await fetch(`${CONFIG.apiUrl}/api/vision/card-removed`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, zone, card }),
+  });
+  const json = await res.json();
+  return { httpStatus: res.status, ...json } as {
+    httpStatus: number;
+    ok: boolean;
+    reason?: string;
+  };
 }
 
 export async function analyzeZoneCrop(
