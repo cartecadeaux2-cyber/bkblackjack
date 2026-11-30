@@ -1,0 +1,22 @@
+{
+  "name": "bkblackjack",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev:server",
+    "dev:web": "npm run dev -w @bk/web",
+    "dev:server": "npm run dev -w @bk/server",
+    "dev:all": "npm run dev:web",
+    "build": "npm run build -w @bk/shared && npm run build -w @bk/engine && npm run build -w @bk/vision && npm run build -w @bk/web && npm run build -w @bk/server",
+    "test": "npm run test -w @bk/engine && npm run test -w @bk/shared && npm run test -w @bk/vision",
+    "test:engine": "npm run test -w @bk/engine",
+    "lint": "npm run lint -w @bk/web --if-present"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

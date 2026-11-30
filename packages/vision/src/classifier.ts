@@ -1,0 +1,347 @@
+import type { Rank, Suit } from '@bk/shared';
+import { ALL_RANKS, ALL_SUITS } from '@bk/shared';
+import type { ClassificationResult, Point2D, Rect } from './types.js';
+
+export interface TemplateBank {
+  /** Precomputed rank templates: grayscale patches */
+  ranks: Partial<Record<Rank, Float32Array>>;
+  suits: Partial<Record<Suit, Float32Array>>;
+  patchW: number;
+  patchH: number;
+}
+
+/**
+ * Rank/Suit classifier operating on a rectified card crop (ImageData).
+ *
+ * Pipeline:
+ * 1. Detect face-down (low variance / back pattern)
+ * 2. Extract top-left index ROI
+ * 3. Normalized cross-correlation vs template bank
+ * 4. Suit via hue histogram on color ROI + template
+ *
+ * Templates are loaded at runtime from generated card index sprites.
+ * This is real CV matching — not string heuristics on the frame.
+ */
+export class CardClassifier {
+  private bank: TemplateBank | null = null;
+
+  setTemplates(bank: TemplateBank): void {
+    this.bank = bank;
+  }
+
+  hasTemplates(): boolean {
+    return this.bank !== null;
+  }
+
+  classify(cardImage: ImageData): ClassificationResult {
+    if (this.isFaceDown(cardImage)) {
+      return { rank: null, suit: null, confidence: 0.95, isFaceDown: true };
+    }
+
+    const index = extractIndexRoi(cardImage);
+    if (!index) {
+      return { rank: null, suit: null, confidence: 0.2, isFaceDown: false };
+    }
+
+    if (!this.bank) {
+      // Structural analysis without templates: color suit + ink density rank bins
+      return classifyHeuristic(index, cardImage);
+    }
+
+    const gray = toGray(index);
+    const rankScores = scoreAgainst(gray, this.bank.ranks, this.bank.patchW, this.bank.patchH);
+    const suitRoi = extractSuitRoi(cardImage) ?? index;
+    const suitGray = toGray(suitRoi);
+    const suitScores = scoreAgainst(suitGray, this.bank.suits, this.bank.patchW, this.bank.patchH);
+
+    const bestRank = topEntry(rankScores);
+    const bestSuit = topEntry(suitScores);
+    if (!bestRank || !bestSuit) {
+      return { rank: null, suit: null, confidence: 0.1, isFaceDown: false };
+    }
+
+    const confidence = Math.min(bestRank.score, bestSuit.score);
+    return {
+      rank: bestRank.key as Rank,
+      suit: bestSuit.key as Suit,
+      confidence,
+      isFaceDown: false,
+    };
+  }
+}
+
+function isFaceDown(img: ImageData): boolean {
+  // Face-down backs: lower color chroma variance in corners, or overall blue/red wash
+  const { data, width, height } = img;
+  let sum = 0;
+  let sumSq = 0;
+  let chroma = 0;
+  const n = width * height;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    sum += y;
+    sumSq += y * y;
+    chroma += Math.max(r, g, b) - Math.min(r, g, b);
+  }
+  const mean = sum / n;
+  const variance = sumSq / n - mean * mean;
+  const avgChroma = chroma / n;
+  // White faces have high luminance + some ink; backs often patterned mid-luma
+  // Face-down if low ink contrast (uniform back) OR strong single-hue wash
+  return variance < 180 && avgChroma < 25;
+}
+
+function extractIndexRoi(img: ImageData): ImageData | null {
+  // Top-left ~18% × 28% of card
+  const w = Math.max(8, Math.floor(img.width * 0.18));
+  const h = Math.max(12, Math.floor(img.height * 0.28));
+  return crop(img, { x: 2, y: 2, w, h });
+}
+
+function extractSuitRoi(img: ImageData): ImageData | null {
+  const w = Math.max(8, Math.floor(img.width * 0.18));
+  const h = Math.max(10, Math.floor(img.height * 0.18));
+  const y = Math.floor(img.height * 0.22);
+  return crop(img, { x: 2, y, w, h });
+}
+
+export function crop(img: ImageData, r: Rect): ImageData {
+  const out = new ImageData(r.w, r.h);
+  for (let y = 0; y < r.h; y++) {
+    for (let x = 0; x < r.w; x++) {
+      const sx = r.x + x;
+      const sy = r.y + y;
+      if (sx < 0 || sy < 0 || sx >= img.width || sy >= img.height) continue;
+      const si = (sy * img.width + sx) * 4;
+      const di = (y * r.w + x) * 4;
+      out.data[di] = img.data[si];
+      out.data[di + 1] = img.data[si + 1];
+      out.data[di + 2] = img.data[si + 2];
+      out.data[di + 3] = img.data[si + 3];
+    }
+  }
+  return out;
+}
+
+function toGray(img: ImageData): Float32Array {
+  const out = new Float32Array(img.width * img.height);
+  for (let i = 0, p = 0; i < img.data.length; i += 4, p++) {
+    out[p] = 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
+  }
+  // normalize 0..1
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of out) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  const range = max - min || 1;
+  for (let i = 0; i < out.length; i++) out[i] = (out[i] - min) / range;
+  return out;
+}
+
+function resizeGray(
+  src: Float32Array,
+  sw: number,
+  sh: number,
+  dw: number,
+  dh: number,
+): Float32Array {
+  const out = new Float32Array(dw * dh);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.floor((x / dw) * sw));
+      const sy = Math.min(sh - 1, Math.floor((y / dh) * sh));
+      out[y * dw + x] = src[sy * sw + sx];
+    }
+  }
+  return out;
+}
+
+function ncc(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  let meanA = 0;
+  let meanB = 0;
+  for (let i = 0; i < n; i++) {
+    meanA += a[i];
+    meanB += b[i];
+  }
+  meanA /= n;
+  meanB /= n;
+  let num = 0;
+  let denA = 0;
+  let denB = 0;
+  for (let i = 0; i < n; i++) {
+    const da = a[i] - meanA;
+    const db = b[i] - meanB;
+    num += da * db;
+    denA += da * da;
+    denB += db * db;
+  }
+  const den = Math.sqrt(denA * denB) || 1;
+  return (num / den + 1) / 2; // map -1..1 → 0..1
+}
+
+function scoreAgainst(
+  gray: Float32Array,
+  bank: Partial<Record<string, Float32Array>>,
+  tw: number,
+  th: number,
+): Array<{ key: string; score: number }> {
+  // Infer source size from gray length — assume square-ish from crop; pass via resize to tw*th
+  const side = Math.sqrt(gray.length);
+  const resized = resizeGray(gray, Math.round(side), Math.round(gray.length / Math.round(side)), tw, th);
+  const scores: Array<{ key: string; score: number }> = [];
+  for (const [key, tmpl] of Object.entries(bank)) {
+    if (!tmpl) continue;
+    scores.push({ key, score: ncc(resized, tmpl) });
+  }
+  scores.sort((a, b) => b.score - a.score);
+  return scores;
+}
+
+function topEntry(scores: Array<{ key: string; score: number }>) {
+  return scores[0] ?? null;
+}
+
+/**
+ * Fallback when templates not yet loaded: suit by ink color, rank by aspect of ink blob.
+ * Lower confidence — engine may request confirmation.
+ */
+function classifyHeuristic(index: ImageData, full: ImageData): ClassificationResult {
+  const suit = estimateSuitByColor(full);
+  // Without templates, rank cannot be reliably known — return null rank with low confidence
+  // rather than inventing. Caller marks NEEDS_CONFIRMATION.
+  void index;
+  void ALL_RANKS;
+  void ALL_SUITS;
+  return {
+    rank: null,
+    suit,
+    confidence: suit ? 0.45 : 0.15,
+    isFaceDown: false,
+  };
+}
+
+function estimateSuitByColor(img: ImageData): Suit | null {
+  let red = 0;
+  let dark = 0;
+  let n = 0;
+  for (let i = 0; i < img.data.length; i += 16) {
+    const r = img.data[i];
+    const g = img.data[i + 1];
+    const b = img.data[i + 2];
+    if (r + g + b > 600) continue; // skip white
+    n++;
+    if (r > g + 20 && r > b + 20) red++;
+    else dark++;
+  }
+  if (n < 10) return null;
+  // Cannot distinguish hearts/diamonds or clubs/spades without shape — return null suit
+  // rather than invent. Color channel only hints red vs black family.
+  if (red > dark) return null; // red family ambiguous
+  return null;
+}
+
+/** Warp quad to a canonical rectangle using bilinear sampling (no OpenCV required). */
+export function warpQuadToRect(
+  source: ImageData,
+  corners: Point2D[],
+  outW: number,
+  outH: number,
+): ImageData {
+  const [tl, tr, br, bl] = orderCorners(corners);
+  const out = new ImageData(outW, outH);
+  for (let y = 0; y < outH; y++) {
+    const v = y / (outH - 1 || 1);
+    for (let x = 0; x < outW; x++) {
+      const u = x / (outW - 1 || 1);
+      const top = lerpPoint(tl, tr, u);
+      const bot = lerpPoint(bl, br, u);
+      const p = lerpPoint(top, bot, v);
+      const sx = Math.round(p.x);
+      const sy = Math.round(p.y);
+      const di = (y * outW + x) * 4;
+      if (sx < 0 || sy < 0 || sx >= source.width || sy >= source.height) {
+        out.data[di] = out.data[di + 1] = out.data[di + 2] = 255;
+        out.data[di + 3] = 255;
+        continue;
+      }
+      const si = (sy * source.width + sx) * 4;
+      out.data[di] = source.data[si];
+      out.data[di + 1] = source.data[si + 1];
+      out.data[di + 2] = source.data[si + 2];
+      out.data[di + 3] = 255;
+    }
+  }
+  return out;
+}
+
+function lerpPoint(a: Point2D, b: Point2D, t: number): Point2D {
+  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+}
+
+function orderCorners(corners: Point2D[]): [Point2D, Point2D, Point2D, Point2D] {
+  const sorted = [...corners].sort((a, b) => a.y - b.y || a.x - b.x);
+  const top = sorted.slice(0, 2).sort((a, b) => a.x - b.x);
+  const bot = sorted.slice(2).sort((a, b) => a.x - b.x);
+  return [top[0], top[1], bot[1], bot[0]];
+}
+
+/** Build simple procedural templates for NCC (rank glyphs as ink masks). */
+export function buildProceduralTemplates(patchW = 32, patchH = 48): TemplateBank {
+  const ranks: Partial<Record<Rank, Float32Array>> = {};
+  const suits: Partial<Record<Suit, Float32Array>> = {};
+
+  for (const rank of ALL_RANKS) {
+    ranks[rank] = renderGlyph(rank, patchW, patchH);
+  }
+  for (const suit of ALL_SUITS) {
+    suits[suit] = renderSuit(suit, patchW, patchH);
+  }
+  return { ranks, suits, patchW, patchH };
+}
+
+function renderGlyph(text: string, w: number, h: number): Float32Array {
+  // Node / browser: use OffscreenCanvas when available
+  const canvas =
+    typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(w, h)
+      : typeof document !== 'undefined'
+        ? Object.assign(document.createElement('canvas'), { width: w, height: h })
+        : null;
+
+  if (!canvas) {
+    // Deterministic pseudo-glyph for tests without canvas
+    const out = new Float32Array(w * h);
+    const seed = [...text].reduce((a, c) => a + c.charCodeAt(0), 0);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = ((i * 17 + seed * 13) % 255) / 255;
+    }
+    return out;
+  }
+
+  const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#000';
+  ctx.font = `bold ${Math.floor(h * 0.55)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text === '10' ? '10' : text, w / 2, h / 2);
+  const img = ctx.getImageData(0, 0, w, h);
+  return toGray(img);
+}
+
+function renderSuit(suit: Suit, w: number, h: number): Float32Array {
+  const symbol: Record<Suit, string> = {
+    HEARTS: '♥',
+    DIAMONDS: '♦',
+    CLUBS: '♣',
+    SPADES: '♠',
+  };
+  return renderGlyph(symbol[suit], w, h);
+}

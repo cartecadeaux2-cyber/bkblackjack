@@ -1,0 +1,18 @@
+[build]
+  base = "."
+  command = "npm install && npm run build -w @bk/web"
+  publish = "apps/web/dist"
+
+[[redirects]]
+  from = "/api/*"
+  to = "https://REPLACE_RENDER_URL/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[build.environment]
+  NODE_VERSION = "20"

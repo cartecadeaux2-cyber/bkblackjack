@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: bkblackjack-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm run start -w @bk/server
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: PUBLIC_WEB_URL
+        sync: false
+      - key: DATA_DIR
+        value: /opt/render/project/src/data
