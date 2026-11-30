@@ -122,6 +122,35 @@ describe('ZonePresenceTracker', () => {
     }
   });
 
+  it('stays PRESENT when isCardLike flickers but baseline still differs', () => {
+    const W = 240;
+    const H = 200;
+    const rect = { x: 20, y: 20, w: 200, h: 160 };
+    const empty = makeFrame(W, H, () => [25, 90, 40]);
+    const withCard = makeFrame(W, H, (x, y) => {
+      if (x >= 70 && x < 170 && y >= 55 && y < 155) return [240, 238, 232];
+      return [25, 90, 40];
+    });
+    // Ambiguous frame: soft card-like region — may fail isCardLike geometry,
+    // but still far from empty baseline → must NOT go EMPTY
+    const soft = makeFrame(W, H, (x, y) => {
+      if (x >= 80 && x < 160 && y >= 60 && y < 150) return [160, 155, 148];
+      return [30, 94, 44];
+    });
+
+    const tracker = new ZonePresenceTracker({ confirmFrames: 3, clearFrames: 12 });
+    tracker.captureBaselines(empty, [{ zone: 'PLAYER_2', rect }]);
+    for (let i = 0; i < 5; i++) tracker.update(withCard);
+    expect(tracker.getSnapshots()[0].phase).toBe('PRESENT');
+
+    for (let i = 0; i < 30; i++) {
+      const frame = i % 2 === 0 ? soft : withCard;
+      const s = tracker.update(frame);
+      expect(s[0].phase).not.toBe('ABSENT');
+      expect(s[0].present).toBe(true);
+    }
+  });
+
   it('rejects thin border-like changes', () => {
     const W = 240;
     const H = 200;

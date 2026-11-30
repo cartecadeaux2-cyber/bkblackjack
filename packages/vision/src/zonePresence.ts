@@ -183,13 +183,17 @@ export class ZonePresenceTracker {
       rt.lastBlobAspect = analysis.aspect;
 
       const occupied = analysis.isCardLike;
-      // While locked PRESENT: require STRONG emptiness (anti-flicker).
-      // A weak/noisy frame must NOT drop presence.
       const lockedPresent = rt.phase === 'PRESENT' || rt.phase === 'REMOVING';
+      /**
+       * LOCKED PRESENCE RULE (anti-flicker):
+       * Once CARD_PRESENT, do NOT use isCardLike to decide emptiness.
+       * Only a return toward the EMPTY baseline counts as "empty".
+       * Any significant diff from baseline = card still there.
+       */
+      const looksLikeEmptyBaseline =
+        analysis.mad < this.cfg.minMad * 0.5 && analysis.blobFrac < 0.06;
       const empty = lockedPresent
-        ? !analysis.isCardLike &&
-          analysis.blobFrac < this.cfg.minBlobFrac * 0.35 &&
-          analysis.mad < this.cfg.minMad * 0.55
+        ? looksLikeEmptyBaseline
         : !analysis.isCardLike && analysis.blobFrac < this.cfg.minBlobFrac * 0.5;
 
       this.advance(rt, occupied, empty);
@@ -210,7 +214,8 @@ export class ZonePresenceTracker {
       out.push({
         zone: rt.zone,
         phase: rt.phase,
-        present: rt.phase === 'PRESENT',
+        // REMOVING still counts as present for consumers (card not gone yet)
+        present: rt.phase === 'PRESENT' || rt.phase === 'REMOVING',
         score: Math.round(analysis.score * 10) / 10,
         meanDiff: Math.round(meanDiff * 10) / 10,
         edgeRatio: 1,
@@ -251,31 +256,30 @@ export class ZonePresenceTracker {
         }
         break;
       case 'PRESENT':
-        // LOCKED: stay PRESENT until many consecutive strong-empty frames
+        // LOCKED: stay PRESENT unless zone looks like empty baseline for clearFrames
         if (empty) {
           rt.missStreak += 1;
           if (rt.missStreak >= this.cfg.clearFrames) {
             rt.phase = 'REMOVING';
-            rt.framesInPhase = rt.missStreak;
+            rt.framesInPhase = 1;
           }
-          // else: keep PRESENT (anti-flicker)
         } else {
+          // Diff from baseline → card still there (even if isCardLike flickered)
           rt.missStreak = 0;
           rt.framesInPhase += 1;
         }
         break;
       case 'REMOVING':
         if (empty) {
-          rt.missStreak += 1;
-          rt.framesInPhase = rt.missStreak;
-          // Need another full clearFrames streak after entering REMOVING
-          if (rt.missStreak >= this.cfg.clearFrames * 2) {
+          rt.framesInPhase += 1;
+          // Second confirmation streak before ABSENT
+          if (rt.framesInPhase >= this.cfg.clearFrames) {
             rt.phase = 'ABSENT';
             rt.framesInPhase = 0;
             rt.missStreak = 0;
           }
         } else {
-          // Any non-empty / card-like signal → lock PRESENT again
+          // Anything not baseline-empty → card still present
           rt.phase = 'PRESENT';
           rt.missStreak = 0;
           rt.framesInPhase = 0;

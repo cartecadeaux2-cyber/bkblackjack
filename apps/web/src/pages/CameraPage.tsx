@@ -52,8 +52,6 @@ const ZONE_COLOR: Record<ZoneKey, string> = {
 const STABILIZE_MS = 60;
 const ID_SAMPLE_GAP_MS = 45;
 const ID_SAMPLES = 3;
-/** Extra card while still PRESENT */
-const REID_CHANGE_THR = 10;
 
 interface StoredZones {
   zones: Partial<Record<ZoneKey, Rect>>;
@@ -90,6 +88,8 @@ export function CameraPage() {
   const idRequested = useRef<Partial<Record<ZoneKey, boolean>>>({});
   const lastIdLuma = useRef<Partial<Record<ZoneKey, Float32Array>>>({});
   const prevPresence = useRef<Partial<Record<ZoneKey, PresencePhase>>>({});
+  /** UI lock: once PRESENT, never show EMPTY until tracker confirms ABSENT */
+  const presenceLocked = useRef<Partial<Record<ZoneKey, boolean>>>({});
   const debounceTimer = useRef<Partial<Record<ZoneKey, number>>>({});
   const inFlight = useRef<Partial<Record<ZoneKey, number>>>({});
   const busyZone = useRef<Partial<Record<ZoneKey, boolean>>>({});
@@ -99,6 +99,7 @@ export function CameraPage() {
   const quotaRef = useRef(false);
   const rafRef = useRef(0);
   const lastTapAt = useRef(0);
+  const presenceLogRef = useRef<string[]>([]);
 
   const [running, setRunning] = useState(false);
   const [appPhase, setAppPhase] = useState<AppPhase>('SETUP');
@@ -109,6 +110,7 @@ export function CameraPage() {
   const [zones, setZones] = useState<Partial<Record<ZoneKey, Rect>>>({});
   const [previewCorner, setPreviewCorner] = useState<Point2D | null>(null);
   const [zoneUi, setZoneUi] = useState<Partial<Record<ZoneKey, ZoneUi>>>({});
+  const [presenceLog, setPresenceLog] = useState<string[]>([]);
   const [analyzing, setAnalyzing] = useState<ZoneKey | null>(null);
   const [fps, setFps] = useState(0);
   const [localVisionOk, setLocalVisionOk] = useState(true);
@@ -263,6 +265,7 @@ export function CameraPage() {
     idRequested.current = {};
     lastIdLuma.current = {};
     prevPresence.current = {};
+    presenceLocked.current = {};
     {
       const emptyUi: Partial<Record<ZoneKey, ZoneUi>> = {};
       for (const z of ZONE_ORDER) {
@@ -296,6 +299,8 @@ export function CameraPage() {
     idRequested.current = {};
     lastIdLuma.current = {};
     prevPresence.current = {};
+    presenceLocked.current = {};
+    presenceLogRef.current = [];
     // Mandatory: all zones EMPTY at game start (no false CARD_PRESENT)
     const emptyUi: Partial<Record<ZoneKey, ZoneUi>> = {};
     for (const z of ZONE_ORDER) {
@@ -307,6 +312,28 @@ export function CameraPage() {
     setDiag('● PARTIE EN COURS');
     emitDealer('START_ROUND');
   }, [appPhase, emitDealer]);
+
+  const pushPresenceLog = useCallback((line: string) => {
+    presenceLogRef.current = [line, ...presenceLogRef.current].slice(0, 24);
+    setPresenceLog([...presenceLogRef.current]);
+    console.log(line);
+  }, []);
+
+  const logPresence = useCallback(
+    (zone: ZoneKey, msg: string) => {
+      const stamp = new Date().toISOString().slice(11, 19);
+      pushPresenceLog(`${stamp} ${ZONE_LABEL[zone]} PRESENCE ${msg}`);
+    },
+    [pushPresenceLog],
+  );
+
+  const logIdentity = useCallback(
+    (zone: ZoneKey, msg: string) => {
+      const stamp = new Date().toISOString().slice(11, 19);
+      pushPresenceLog(`${stamp} ${ZONE_LABEL[zone]} IDENTITY ${msg}`);
+    },
+    [pushPresenceLog],
+  );
 
   const identifyZone = useCallback(
     async (zone: ZoneKey, reason: string) => {
@@ -323,12 +350,17 @@ export function CameraPage() {
       idRequested.current[zone] = true;
       idStabRef.current.reset(zone);
       setAnalyzing(zone);
+      // IDENTITY only — never change presence label away from CARD PRESENT
+      logIdentity(zone, 'IDENTIFYING');
       setZoneUi((p) => ({
         ...p,
         [zone]: {
           phase: 'PRESENT',
-          label: 'IDENTIFYING',
-          cards: p[zone]?.cards === 'EMPTY' ? '…' : p[zone]?.cards || '…',
+          label: 'CARD PRESENT',
+          cards:
+            p[zone]?.cards === 'EMPTY'
+              ? 'IDENTIFYING'
+              : p[zone]?.cards || 'IDENTIFYING',
         },
       }));
 
@@ -408,11 +440,13 @@ export function CameraPage() {
             .replace(/H$/, '♥')
             .replace(/D$/, '♦')
             .replace(/C$/, '♣');
+          logIdentity(zone, pretty);
+          // Keep label CARD PRESENT — identity is in cards field only
           setZoneUi((p) => ({
             ...p,
             [zone]: {
               phase: 'PRESENT',
-              label: 'IDENTIFIED',
+              label: 'CARD PRESENT',
               cards: `${pretty} ${Math.round(committedConf * 100)}%`,
             },
           }));
@@ -446,15 +480,16 @@ export function CameraPage() {
             setDiag(`${ZONE_LABEL[zone]} → ${pretty}`);
           }
         } else {
-          // Presence stays CARD_PRESENT — identity may be unknown (never force EMPTY)
+          // Presence STAYS CARD_PRESENT — identity unknown does NOT clear presence
+          logIdentity(zone, 'UNKNOWN');
           setZoneUi((p) => {
             const prev = p[zone];
             const keepId =
               prev?.cards &&
               prev.cards !== 'EMPTY' &&
               prev.cards !== '…' &&
-              prev.cards !== 'IDENTITY_UNKNOWN' &&
-              prev.label === 'IDENTIFIED'
+              prev.cards !== 'IDENTIFYING' &&
+              prev.cards !== 'IDENTITY_UNKNOWN'
                 ? prev.cards
                 : 'IDENTITY_UNKNOWN';
             return {
@@ -467,19 +502,18 @@ export function CameraPage() {
             };
           });
           idRequested.current[zone] = false;
-          // One quiet retry — does not touch presence
+          // Quiet ID retry only — never touches presence
           window.setTimeout(() => {
             if (
               phaseRef.current === 'GAME_RUNNING' &&
-              (prevPresence.current[zone] === 'PRESENT' ||
-                prevPresence.current[zone] === 'REMOVING') &&
+              presenceLocked.current[zone] &&
               !busyZone.current[zone] &&
               !idRequested.current[zone]
             ) {
               void identifyRef.current(zone, 'retry');
             }
-          }, 280);
-          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT — identité en cours`);
+          }, 400);
+          setDiag(`${ZONE_LABEL[zone]} CARD PRESENT · IDENTITY UNKNOWN`);
         }
       } finally {
         if (inFlight.current[zone] === seq) {
@@ -490,7 +524,7 @@ export function CameraPage() {
       }
       void reason;
     },
-    [sessionId, geminiOk],
+    [sessionId, geminiOk, logIdentity],
   );
 
   useEffect(() => {
@@ -500,7 +534,7 @@ export function CameraPage() {
   const scheduleIdentify = useCallback(
     (zone: ZoneKey, reason: string) => {
       if (phaseRef.current !== 'GAME_RUNNING') return;
-      if (idRequested.current[zone] && reason !== 'reid') return;
+      if (idRequested.current[zone] && reason !== 'retry') return;
       const prev = debounceTimer.current[zone];
       if (prev) window.clearTimeout(prev);
       debounceTimer.current[zone] = window.setTimeout(() => {
@@ -512,12 +546,15 @@ export function CameraPage() {
 
   const onLocalClear = useCallback(
     async (zone: ZoneKey) => {
+      // Only called after tracker confirmed ABSENT
+      presenceLocked.current[zone] = false;
       idRequested.current[zone] = false;
       lastIdLuma.current[zone] = undefined;
       busyZone.current[zone] = false;
       const t = debounceTimer.current[zone];
       if (t) window.clearTimeout(t);
       idStabRef.current.clearCommitted(zone);
+      logPresence(zone, 'EMPTY');
       setZoneUi((p) => ({
         ...p,
         [zone]: { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' },
@@ -530,7 +567,7 @@ export function CameraPage() {
         }
       }
     },
-    [sessionId],
+    [sessionId, logPresence],
   );
 
   // Camera loop
@@ -609,26 +646,8 @@ export function CameraPage() {
               score: snap.score,
             });
           }
-
-          // While PRESENT in game: detect added card via local crop change
-          if (
-            phase === 'GAME_RUNNING' &&
-            snap.phase === 'PRESENT' &&
-            idRequested.current[key] &&
-            lastIdLuma.current[key] &&
-            zmap[key]
-          ) {
-            const { score, luma } = cropDiffScore(
-              canvas,
-              zmap[key]!,
-              lastIdLuma.current[key]!,
-            );
-            if (score >= REID_CHANGE_THR) {
-              lastIdLuma.current[key] = luma;
-              idRequested.current[key] = false;
-              scheduleIdentify(key, 'reid');
-            }
-          }
+          // NOTE: no cropDiff reid while PRESENT — that caused IDENTIFYING flicker.
+          // Identity retries are handled only by the ID worker.
         }
 
         if (changes.length) {
@@ -637,15 +656,29 @@ export function CameraPage() {
             for (const { key, presence } of changes) {
               const cur = next[key];
               if (presence === 'ABSENT') {
+                // UI shield: ignore ABSENT if still locked (tracker glitch)
+                if (presenceLocked.current[key] && cur?.label === 'CARD PRESENT') {
+                  // Wait — only clear via onLocalClear after we unlock below
+                  continue;
+                }
                 next[key] = { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' };
               } else if (presence === 'CANDIDATE') {
-                next[key] = {
-                  phase: 'CANDIDATE',
-                  label: 'CARD_CANDIDATE',
-                  cards: '…',
-                };
+                if (presenceLocked.current[key]) {
+                  // Stay CARD PRESENT visually while locked
+                  next[key] = {
+                    phase: 'PRESENT',
+                    label: 'CARD PRESENT',
+                    cards: cur?.cards && cur.cards !== 'EMPTY' ? cur.cards : '…',
+                  };
+                } else {
+                  next[key] = {
+                    phase: 'CANDIDATE',
+                    label: 'CARD_CANDIDATE',
+                    cards: '…',
+                  };
+                }
               } else if (presence === 'PRESENT' || presence === 'REMOVING') {
-                // REMOVING still displays as CARD PRESENT (no flicker to EMPTY)
+                presenceLocked.current[key] = true;
                 const keep =
                   cur?.cards &&
                   cur.cards !== 'EMPTY' &&
@@ -653,7 +686,7 @@ export function CameraPage() {
                     ? cur.cards
                     : '…';
                 next[key] = {
-                  phase: presence === 'REMOVING' ? 'REMOVING' : 'PRESENT',
+                  phase: 'PRESENT',
                   label: 'CARD PRESENT',
                   cards: keep,
                 };
@@ -663,19 +696,24 @@ export function CameraPage() {
           });
 
           for (const { key, presence, prev } of changes) {
+            if (presence === 'CANDIDATE' && prev === 'ABSENT') {
+              logPresence(key, 'CANDIDATE');
+            }
             if (
-              phase === 'GAME_RUNNING' &&
-              presence === 'PRESENT' &&
+              (presence === 'PRESENT' || presence === 'REMOVING') &&
               prev !== 'PRESENT' &&
               prev !== 'REMOVING'
             ) {
+              presenceLocked.current[key] = true;
+              logPresence(key, 'CARD_PRESENT');
               if (!idRequested.current[key]) scheduleIdentify(key, 'present');
             }
-            // Only clear when firmly ABSENT (never on REMOVING / ID failure)
+            // Firm ABSENT only — unlock then clear (identity never triggers this)
             if (
               presence === 'ABSENT' &&
               (prev === 'PRESENT' || prev === 'REMOVING')
             ) {
+              presenceLocked.current[key] = false;
               void onLocalClear(key);
             }
           }
@@ -712,7 +750,16 @@ export function CameraPage() {
 
     rafRef.current = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [running, firstTap, previewCorner, scheduleIdentify, onLocalClear, emitMetrics, fps]);
+  }, [
+    running,
+    firstTap,
+    previewCorner,
+    scheduleIdentify,
+    onLocalClear,
+    logPresence,
+    emitMetrics,
+    fps,
+  ]);
 
   function canvasPointFromClient(
     el: HTMLCanvasElement,
@@ -841,29 +888,52 @@ export function CameraPage() {
       <div className="presence-board">
         {ZONE_ORDER.map((key) => {
           const u = zoneUi[key];
-          const busy = analyzing === key;
+          const present =
+            !!u &&
+            (u.label === 'CARD PRESENT' ||
+              u.phase === 'PRESENT' ||
+              u.phase === 'REMOVING' ||
+              u.phase === 'CANDIDATE');
+          const identity =
+            analyzing === key
+              ? 'IDENTIFYING'
+              : u?.cards && u.cards !== 'EMPTY' && u.cards !== '—'
+                ? u.cards
+                : present
+                  ? '…'
+                  : '—';
           return (
             <div
               key={key}
-              className={`presence-card ${
-                u && u.phase !== 'ABSENT' && u.phase !== 'EMPTY' ? 'present' : 'absent'
-              }`}
+              className={`presence-card ${present ? 'present' : 'absent'}`}
             >
               <div className="presence-title">{ZONE_LABEL[key]}</div>
               <div className="presence-state">
-                {busy
-                  ? 'IDENTIFYING'
-                  : u?.cards && u.cards !== 'EMPTY'
-                    ? u.cards
-                    : 'EMPTY'}
+                {present ? 'CARD PRESENT' : 'EMPTY'}
               </div>
-              <div className="presence-meta">
-                {busy ? 'IDENTIFYING' : u?.label || 'EMPTY'}
-              </div>
+              <div className="presence-meta">{identity}</div>
             </div>
           );
         })}
       </div>
+
+      {inGame && presenceLog.length > 0 && (
+        <pre
+          style={{
+            margin: 0,
+            padding: '0.5rem 0.65rem',
+            fontSize: '0.72rem',
+            lineHeight: 1.35,
+            maxHeight: 140,
+            overflow: 'auto',
+            background: 'rgba(0,0,0,0.35)',
+            borderRadius: 8,
+            color: '#c8d0d8',
+          }}
+        >
+          {presenceLog.slice(0, 12).join('\n')}
+        </pre>
+      )}
 
       {!inGame && <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--muted)' }}>{diag}</p>}
       {inGame && diag && diag !== '● PARTIE EN COURS' && (
@@ -893,6 +963,9 @@ export function CameraPage() {
               idRequested.current = {};
               lastIdLuma.current = {};
               prevPresence.current = {};
+              presenceLocked.current = {};
+              presenceLogRef.current = [];
+              setPresenceLog([]);
               setZoneUi({});
               setAppPhase('READY');
               setDiag('READY — manche suivante (zones conservées)');

@@ -1,4 +1,4 @@
-import type { ZoneId } from '@bk/shared';
+import type { Rank, Suit, ZoneId } from '@bk/shared';
 import {
   buildCalibration,
   buildCalibrationFromImageZones,
@@ -283,8 +283,8 @@ export class VisionPipeline {
           type: 'CARD_UPDATE',
           trackingId: track.trackingId,
           zone: track.zone as ZoneId,
-          rank: cls.rank ?? track.lastKnownCard?.rank,
-          suit: cls.suit ?? track.lastKnownCard?.suit,
+          rank: (cls.rank ?? track.lastKnownCard?.rank) as Rank | undefined,
+          suit: (cls.suit ?? track.lastKnownCard?.suit) as Suit | undefined,
           confidence: cls.confidence,
           status,
         });
