@@ -430,6 +430,23 @@ a {
   margin-top: 0.15rem;
 }
 
+.gemini-sent {
+  padding: 0.5rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid rgba(212, 181, 106, 0.35);
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.gemini-sent-img {
+  display: block;
+  max-width: 100%;
+  width: min(360px, 100%);
+  border-radius: 8px;
+  border: 1px solid rgba(232, 240, 234, 0.2);
+  background: #111;
+  margin-top: 0.35rem;
+}
+
 .crops-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

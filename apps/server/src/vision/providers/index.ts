@@ -11,7 +11,8 @@ export function createVisionProvider(): {
   const pref = (process.env.VISION_PROVIDER || 'gemini').toLowerCase();
   const geminiKey = process.env.GEMINI_API_KEY || '';
   const openaiKey = process.env.OPENAI_API_KEY || '';
-  const geminiModel = process.env.GEMINI_MODEL;
+  const geminiModel =
+    process.env.VISION_MODEL || process.env.GEMINI_MODEL || 'gemini-2.0-flash';
   const openaiModel = process.env.OPENAI_VISION_MODEL;
 
   const gemini = geminiKey

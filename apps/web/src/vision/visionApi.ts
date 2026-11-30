@@ -42,6 +42,17 @@ export interface VisionAnalyzeResponse {
   error?: string;
 }
 
+export interface CropPacket {
+  /** Exact data URL that will be sent (same JPEG bytes as API) */
+  dataUrl: string;
+  /** base64 without prefix */
+  base64: string;
+  width: number;
+  height: number;
+  bytes: number;
+  cropMs: number;
+}
+
 export async function fetchVisionStatus() {
   const res = await fetch(`${CONFIG.apiUrl}/api/vision/status`);
   return res.json() as Promise<{
@@ -58,70 +69,86 @@ export async function analyzeZoneCrop(
   zone: VisionZoneKey,
   imageBase64: string,
   mimeType = 'image/jpeg',
+  signal?: AbortSignal,
 ): Promise<VisionAnalyzeResponse> {
   const res = await fetch(`${CONFIG.apiUrl}/api/vision/analyze`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, zone, imageBase64, mimeType }),
+    signal,
   });
   const json = (await res.json()) as VisionAnalyzeResponse & { error?: string };
-  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(json.error || `HTTP ${res.status}`) as Error & {
+      httpStatus?: number;
+      body?: unknown;
+    };
+    err.httpStatus = res.status;
+    err.body = json;
+    throw err;
+  }
   return json;
 }
 
-/** Export a canvas ROI as JPEG base64 (no data: prefix). */
-export function cropToJpegBase64(
+/**
+ * Build the EXACT JPEG that will be posted to Gemini.
+ * Light upscale if crop is tiny; high JPEG quality; no destructive filters.
+ */
+export function buildCropPacket(
   source: HTMLCanvasElement,
   rect: { x: number; y: number; w: number; h: number },
-  quality = 0.85,
-): string {
-  const w = Math.max(8, Math.round(rect.w));
-  const h = Math.max(8, Math.round(rect.h));
+  quality = 0.92,
+): CropPacket {
+  const t0 = performance.now();
+  const rw = Math.max(8, Math.round(rect.w));
+  const rh = Math.max(8, Math.round(rect.h));
+  // Target ~480 on long side for Flash readability without huge payloads
+  const long = Math.max(rw, rh);
+  const scale = long < 280 ? 480 / long : long > 640 ? 640 / long : 1;
+
   const c = document.createElement('canvas');
-  // Upscale tiny crops so the VLM sees readable indexes
-  const scale = Math.max(1, Math.min(2.5, 320 / Math.min(w, h)));
-  c.width = Math.round(w * scale);
-  c.height = Math.round(h * scale);
+  c.width = Math.max(32, Math.round(rw * scale));
+  c.height = Math.max(32, Math.round(rh * scale));
   const ctx = c.getContext('2d')!;
   ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(
-    source,
-    rect.x,
-    rect.y,
-    rect.w,
-    rect.h,
-    0,
-    0,
-    c.width,
-    c.height,
-  );
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, rect.x, rect.y, rect.w, rect.h, 0, 0, c.width, c.height);
+
   const dataUrl = c.toDataURL('image/jpeg', quality);
-  return dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+  const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+  const bytes = Math.round((base64.length * 3) / 4);
+
+  return {
+    dataUrl,
+    base64,
+    width: c.width,
+    height: c.height,
+    bytes,
+    cropMs: Math.round((performance.now() - t0) * 10) / 10,
+  };
 }
 
-/** Cheap average-hash for crop cache (skip identical AI calls). */
-export function averageHash(
+/** Mean absolute luma diff 0..255 between two 16x16 downsamples — local change score */
+export function cropDiffScore(
   source: HTMLCanvasElement,
   rect: { x: number; y: number; w: number; h: number },
-): string {
-  const size = 8;
+  prevLuma: Float32Array | null,
+): { score: number; luma: Float32Array } {
+  const size = 16;
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
   const ctx = c.getContext('2d')!;
   ctx.drawImage(source, rect.x, rect.y, rect.w, rect.h, 0, 0, size, size);
   const data = ctx.getImageData(0, 0, size, size).data;
-  const lumas: number[] = [];
-  for (let i = 0; i < data.length; i += 4) {
-    lumas.push(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+  const luma = new Float32Array(size * size);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    luma[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
   }
-  const mean = lumas.reduce((a, b) => a + b, 0) / lumas.length;
-  return lumas.map((v) => (v >= mean ? '1' : '0')).join('');
-}
-
-export function hamming(a: string, b: string): number {
-  const n = Math.min(a.length, b.length);
-  let d = 0;
-  for (let i = 0; i < n; i++) if (a[i] !== b[i]) d++;
-  return d + Math.abs(a.length - b.length);
+  if (!prevLuma || prevLuma.length !== luma.length) {
+    return { score: 999, luma };
+  }
+  let sum = 0;
+  for (let i = 0; i < luma.length; i++) sum += Math.abs(luma[i] - prevLuma[i]);
+  return { score: sum / luma.length, luma };
 }

@@ -25,8 +25,8 @@ export interface CardTrackerOptions {
 }
 
 const DEFAULTS: CardTrackerOptions = {
-  confirmHits: 2,
-  minConfidence: 0.55,
+  confirmHits: 1, // Flash + local change already gated; 1 hit for speed
+  minConfidence: 0.45,
 };
 
 /**

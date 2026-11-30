@@ -10,27 +10,21 @@ import {
 
 const RANKS: Rank[] = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
 
-export const VISION_SYSTEM_PROMPT = `You are a playing-card reader for a physical Blackjack table camera.
-You receive ONE cropped photo of a single table zone (dealer or one player).
-Return ONLY valid JSON matching the schema. Do not invent cards.
-Only report cards whose rank AND suit are clearly visible in the image.
-If no cards are visible, return empty cards with status "empty".
-If something looks like a card but is unreadable, return status "unclear" and cards [].
-Ranks: A,2,3,4,5,6,7,8,9,10,J,Q,K
-Suits letters: S=spades, H=hearts, D=diamonds, C=clubs
-Order cards left-to-right / bottom-to-top as visible on the table.
-Never guess. Never add narrative text outside JSON.`;
+/** Tiny prompt — keep tokens low for Flash latency. */
+export const VISION_PROMPT = `Identify the physical playing cards visible in this image.
+Return JSON only.
+Allowed ranks: A,2,3,4,5,6,7,8,9,10,J,Q,K
+Allowed suits: S,H,D,C
+If no card is clearly visible: {"cards":[],"status":"empty","confidence":0.9}
+If unreadable: {"cards":[],"status":"unclear","confidence":0.2}
+Never guess. Example: {"cards":[{"rank":"A","suit":"H","confidence":0.97}],"status":"cards","confidence":0.97}`;
 
-export function buildUserPrompt(zone: VisionZoneKey): string {
-  return `Analyze this Blackjack zone crop: ${zone}.
-Respond with JSON only:
-{
-  "zone": "${zone}",
-  "status": "empty" | "cards" | "unclear",
-  "cards": [ { "rank": "A|2|...|K", "suit": "S|H|D|C", "confidence": 0.0 } ],
-  "confidence": 0.0
-}`;
+export function buildUserPrompt(_zone: VisionZoneKey): string {
+  return VISION_PROMPT;
 }
+
+/** @deprecated keep export name for providers */
+export const VISION_SYSTEM_PROMPT = VISION_PROMPT;
 
 export function parseVisionJson(
   text: string,
@@ -48,7 +42,6 @@ export function parseVisionJson(
   try {
     raw = JSON.parse(cleaned);
   } catch {
-    // try extract first {...}
     const m = cleaned.match(/\{[\s\S]*\}/);
     if (!m) {
       return {
@@ -58,7 +51,7 @@ export function parseVisionJson(
         confidence: 0,
         provider,
         model,
-        raw: { parseError: true, text: cleaned.slice(0, 400) },
+        raw: { parseError: true, text: cleaned.slice(0, 500) },
       };
     }
     try {
@@ -71,7 +64,7 @@ export function parseVisionJson(
         confidence: 0,
         provider,
         model,
-        raw: { parseError: true, text: cleaned.slice(0, 400) },
+        raw: { parseError: true, text: cleaned.slice(0, 500) },
       };
     }
   }
@@ -102,10 +95,7 @@ export function validateVisionPayload(
   }
 
   if (status === 'cards' && cards.length === 0) status = 'unclear';
-  if (status === 'empty') {
-    // force empty list
-    cards.length = 0;
-  }
+  if (status === 'empty') cards.length = 0;
 
   let confidence = Number(obj.confidence);
   if (!Number.isFinite(confidence)) {
@@ -118,15 +108,7 @@ export function validateVisionPayload(
   }
   confidence = Math.max(0, Math.min(1, confidence));
 
-  return {
-    zone,
-    status,
-    cards,
-    confidence,
-    provider,
-    model,
-    raw,
-  };
+  return { zone, status, cards, confidence, provider, model, raw };
 }
 
 function parseOneCard(c: unknown): VisionCard | null {

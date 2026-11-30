@@ -1,9 +1,8 @@
-import { buildUserPrompt, parseVisionJson, VISION_SYSTEM_PROMPT } from '../schema.js';
+import { buildUserPrompt, parseVisionJson } from '../schema.js';
 import type { VisionProvider, VisionZoneKey } from '../types.js';
 
 /**
- * Gemini multimodal vision via REST (no SDK key leak to client).
- * Model from GEMINI_MODEL env (default gemini-2.0-flash).
+ * Gemini Flash via REST. Model: VISION_MODEL || GEMINI_MODEL || gemini-2.0-flash
  */
 export class GeminiVisionProvider implements VisionProvider {
   readonly name = 'gemini';
@@ -12,7 +11,11 @@ export class GeminiVisionProvider implements VisionProvider {
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
-    this.model = model || process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+    this.model =
+      model ||
+      process.env.VISION_MODEL ||
+      process.env.GEMINI_MODEL ||
+      'gemini-2.0-flash';
   }
 
   isReady(): boolean {
@@ -34,7 +37,7 @@ export class GeminiVisionProvider implements VisionProvider {
         {
           role: 'user',
           parts: [
-            { text: `${VISION_SYSTEM_PROMPT}\n\n${buildUserPrompt(zone)}` },
+            { text: buildUserPrompt(zone) },
             {
               inline_data: {
                 mime_type: mimeType || 'image/jpeg',
@@ -45,20 +48,23 @@ export class GeminiVisionProvider implements VisionProvider {
         },
       ],
       generationConfig: {
-        temperature: 0.1,
+        temperature: 0,
+        maxOutputTokens: 256,
         responseMimeType: 'application/json',
       },
     };
 
+    const t0 = Date.now();
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    const httpMs = Date.now() - t0;
+    const errText = res.ok ? '' : await res.text().catch(() => '');
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 300)}`);
+      throw new Error(`Gemini HTTP ${res.status} (${httpMs}ms): ${errText.slice(0, 400)}`);
     }
 
     const json = (await res.json()) as {
@@ -67,9 +73,20 @@ export class GeminiVisionProvider implements VisionProvider {
     const text =
       json.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') ||
       '';
-    if (!text) throw new Error('Gemini empty response');
+    if (!text) {
+      throw new Error(`Gemini empty response (${httpMs}ms)`);
+    }
 
-    return parseVisionJson(text, zone, this.name, this.model);
+    const parsed = parseVisionJson(text, zone, this.name, this.model);
+    return {
+      ...parsed,
+      raw: {
+        httpStatus: res.status,
+        httpMs,
+        text,
+        parsed: parsed.raw,
+      },
+    };
   }
 }
 

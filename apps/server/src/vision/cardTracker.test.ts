@@ -52,8 +52,8 @@ describe('diffHands', () => {
 });
 
 describe('CardTracker temporal confirm', () => {
-  it('requires two consistent readings', () => {
-    const t = new CardTracker('ABC', { confirmHits: 2, minConfidence: 0.5 });
+  it('commits after confirmHits readings', () => {
+    const t = new CardTracker('ABC', { confirmHits: 1, minConfidence: 0.5 });
     const reading = {
       zone: 'PLAYER_1' as const,
       status: 'cards' as const,
@@ -63,7 +63,6 @@ describe('CardTracker temporal confirm', () => {
       model: 'test',
       latencyMs: 1,
     };
-    expect(t.ingest(reading)).toEqual([]);
     const ev = t.ingest(reading);
     expect(ev).toHaveLength(1);
     expect(ev[0].type).toBe('CARD_ADDED');

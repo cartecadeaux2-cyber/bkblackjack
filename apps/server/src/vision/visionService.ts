@@ -13,7 +13,7 @@ export class VisionService {
   private fallback;
   private providerName: string;
   private cooldowns = new Map<string, number>();
-  private cooldownMs = Number(process.env.VISION_COOLDOWN_MS || 1200);
+  private cooldownMs = Number(process.env.VISION_COOLDOWN_MS || 800);
 
   constructor() {
     const created = createVisionProvider();
