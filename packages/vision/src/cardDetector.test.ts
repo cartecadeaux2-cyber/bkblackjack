@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { CardDetector } from './cardDetector.js';
 import { buildCalibrationFromImageZones } from './calibration.js';
 
-function makeFrame(w: number, h: number, fill: (x: number, y: number) => [number, number, number]): ImageData {
+function makeFrame(
+  w: number,
+  h: number,
+  fill: (x: number, y: number) => [number, number, number],
+): ImageData {
   const data = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -17,7 +21,7 @@ function makeFrame(w: number, h: number, fill: (x: number, y: number) => [number
   return { data, width: w, height: h, colorSpace: 'srgb' } as ImageData;
 }
 
-describe('CardDetector baseline diff', () => {
+describe('CardDetector zone score', () => {
   it('detects a bright card after empty baseline', () => {
     const W = 200;
     const H = 160;
@@ -32,12 +36,10 @@ describe('CardDetector baseline diff', () => {
       imageSize: { width: W, height: H },
     });
 
-    // Green felt empty
     const empty = makeFrame(W, H, () => [20, 90, 35]);
     const det = new CardDetector();
     det.captureBaselines(empty, cal);
 
-    // Same scene + white card rectangle in DEALER zone
     const withCard = makeFrame(W, H, (x, y) => {
       if (x >= 60 && x < 130 && y >= 45 && y < 115) return [240, 240, 235];
       return [20, 90, 35];
@@ -46,8 +48,8 @@ describe('CardDetector baseline diff', () => {
     const dets = det.detect(withCard, cal, ['DEALER']);
     expect(dets.length).toBeGreaterThanOrEqual(1);
     expect(dets[0].zone).toBe('DEALER');
-    expect(dets[0].bbox.w).toBeGreaterThan(40);
-    expect(dets[0].bbox.h).toBeGreaterThan(40);
+    const scores = det.getLastScores();
+    expect(scores.find((s) => s.zone === 'DEALER')?.present).toBe(true);
   });
 
   it('stays quiet on empty table matching baseline', () => {
@@ -66,8 +68,11 @@ describe('CardDetector baseline diff', () => {
     const empty = makeFrame(W, H, () => [25, 80, 40]);
     const det = new CardDetector();
     det.captureBaselines(empty, cal);
-    const again = makeFrame(W, H, () => [26, 81, 41]); // tiny noise
+    const again = makeFrame(W, H, () => [26, 81, 41]);
     const dets = det.detect(again, cal, ['DEALER']);
     expect(dets.length).toBe(0);
+    expect(det.getLastScores().find((s) => s.zone === 'DEALER')?.present).toBe(
+      false,
+    );
   });
 });

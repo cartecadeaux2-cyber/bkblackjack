@@ -106,13 +106,17 @@ export function CameraPage() {
   const lockZones = useCallback(() => {
     const pipe = pipelineRef.current;
     const canvas = canvasRef.current;
+    const video = videoRef.current;
     if (!pipe || !canvas) return;
     if (!ZONE_ORDER.every((z) => zones[z])) {
       setDiag('Il manque une zone — finis les 4 rectangles');
       return;
     }
-    // Snapshot empty table NOW — detection compares against this baseline
+    // Force a fresh video → canvas draw, then snapshot empty table
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (ctx && video && video.videoWidth) {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    }
     const emptyFrame = ctx
       ? ctx.getImageData(0, 0, canvas.width, canvas.height)
       : null;
@@ -152,9 +156,13 @@ export function CameraPage() {
   const recaptureBaseline = useCallback(() => {
     const pipe = pipelineRef.current;
     const canvas = canvasRef.current;
+    const video = videoRef.current;
     if (!pipe || !canvas || !locked) return;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
+    if (video && video.videoWidth) {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    }
     const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const ok = pipe.captureEmptyBaselines(frame);
     pipe.resetTracking();
@@ -190,6 +198,7 @@ export function CameraPage() {
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     const octx = overlay.getContext('2d')!;
     let lastMetricsEmit = 0;
+    let lastUi = 0;
 
     const loop = () => {
       rafRef.current = requestAnimationFrame(loop);
@@ -218,44 +227,74 @@ export function CameraPage() {
       }
       ctx.drawImage(video, 0, 0, w, h);
       const frame = ctx.getImageData(0, 0, w, h);
+
+      // Sanity: black/empty frame = canvas pipeline broken
+      let sampleSum = 0;
+      for (let i = 0; i < 64; i++) {
+        const idx = (i * 97 * 4) % (frame.data.length - 4);
+        sampleSum += frame.data[idx] + frame.data[idx + 1] + frame.data[idx + 2];
+      }
+      const frameAlive = sampleSum / (64 * 3) > 4;
+
       const pipe = pipelineRef.current;
       if (!pipe) return;
 
       const result = pipe.processFrame(frame);
-      setMetrics({
-        fps: result.metrics.fps,
-        latencyMs: result.metrics.latencyMs,
-        detections: result.metrics.detections,
-        tracks: result.metrics.tracks,
-      });
-      if (locked && result.cards.length > 0) {
-        const top = result.cards[0];
-        const tag = top.lastKnownCard
-          ? `${top.lastKnownCard.rank}${top.lastKnownCard.suit[0]}`
-          : top.status;
-        setDiag(
-          `Détecté: ${result.metrics.detections} · ${top.zone ?? '?'} ${tag}`,
-        );
+      const nowUi = performance.now();
+      if (nowUi - lastUi > 250) {
+        lastUi = nowUi;
+        setMetrics({
+          fps: result.metrics.fps,
+          latencyMs: result.metrics.latencyMs,
+          detections: result.metrics.detections,
+          tracks: result.metrics.tracks,
+        });
+        if (!frameAlive) {
+          setDiag('FRAME NOIR — recharge la page caméra');
+        } else if (locked && result.cards.length > 0) {
+          const top = result.cards[0];
+          const tag = top.lastKnownCard
+            ? `${top.lastKnownCard.rank}${top.lastKnownCard.suit[0]}`
+            : top.status;
+          setDiag(
+            `Détecté: ${result.metrics.detections} · ${top.zone ?? '?'} ${tag}`,
+          );
+        } else if (locked && pipe.hasBaselines()) {
+          const scores = pipe.getZoneScores();
+          const best = [...scores].sort((a, b) => b.score - a.score)[0];
+          if (best) {
+            setDiag(
+              `Scan ${best.zone} score ${best.score.toFixed(1)} (seuil 7) — pose une carte`,
+            );
+          }
+        }
       }
 
       octx.clearRect(0, 0, w, h);
 
-      // Draw defined / locked zones
+      // Draw defined / locked zones + live presence scores
       const zmap = zonesRef.current;
+      const scores = locked ? pipe.getZoneScores() : [];
+      const scoreByZone = new Map(scores.map((s) => [s.zone, s]));
       for (const key of ZONE_ORDER) {
         const rect = zmap[key];
         if (!rect) continue;
-        octx.strokeStyle = ZONE_COLOR[key];
+        const sc = scoreByZone.get(key);
+        octx.strokeStyle = sc?.present ? '#3d9b6e' : ZONE_COLOR[key];
         octx.lineWidth = locked ? 3 : 2;
         octx.strokeRect(rect.x, rect.y, rect.w, rect.h);
-        octx.fillStyle = ZONE_COLOR[key] + '33';
+        octx.fillStyle = (sc?.present ? '#3d9b6e' : ZONE_COLOR[key]) + '33';
         octx.fillRect(rect.x, rect.y, rect.w, rect.h);
-        octx.fillStyle = ZONE_COLOR[key];
+        octx.fillStyle = sc?.present ? '#3d9b6e' : ZONE_COLOR[key];
         octx.font = 'bold 14px Outfit, sans-serif';
         octx.fillText(ZONE_LABEL[key], rect.x + 6, rect.y + 18);
-        if (locked) {
-          octx.font = '11px Outfit, sans-serif';
-          octx.fillText('LOCK', rect.x + 6, rect.y + 34);
+        if (locked && sc) {
+          octx.font = '11px monospace';
+          octx.fillText(
+            `${sc.present ? 'CARD' : 'empty'} ${sc.score.toFixed(1)}`,
+            rect.x + 6,
+            rect.y + 34,
+          );
         }
       }
 
@@ -435,7 +474,8 @@ export function CameraPage() {
 
       <div className="video-wrap">
         <video ref={videoRef} playsInline muted />
-        <canvas ref={canvasRef} style={{ display: 'none' }} />
+        {/* Must NOT be display:none — mobile browsers return black getImageData otherwise */}
+        <canvas ref={canvasRef} className="process-canvas" aria-hidden />
         <canvas
           ref={overlayRef}
           className="overlay"

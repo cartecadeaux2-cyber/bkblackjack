@@ -122,6 +122,10 @@ export class VisionPipeline {
     return this.detector.hasBaselines();
   }
 
+  getZoneScores() {
+    return this.detector.getLastScores();
+  }
+
   resetTracking(): void {
     this.cardTracker.reset();
     this.markerTrackerRed.reset();

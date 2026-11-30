@@ -2,42 +2,50 @@ import type { ZoneId } from '@bk/shared';
 import { centroid, pointInRect, transformPoint } from './geometry.js';
 import type { CalibrationData, DetectionCandidate, Point2D, Rect } from './types.js';
 
-/** Per-zone empty-table luminance snapshot (downsampled). */
+/** Per-zone empty-table stats + downsampled luma. */
 export interface ZoneBaseline {
   zone: ZoneId;
   roi: Rect;
-  /** Downsampled luma, row-major, size bw×bh */
   luma: Float32Array;
   bw: number;
   bh: number;
   meanLuma: number;
+  stdLuma: number;
+  edgeMean: number;
+}
+
+export interface ZoneScore {
+  zone: ZoneId;
+  score: number;
+  meanDiff: number;
+  present: boolean;
 }
 
 /**
- * Detect cards inside locked zone ROIs.
+ * Card presence detector for locked ROIs.
  *
- * Primary cue: difference vs empty-zone baseline (captured at lock).
- * Secondary: Sobel edge energy (cards have strong borders).
- * Tertiary: adaptive bright-blob (legacy fallback without baseline).
- *
- * Why not YOLO here: no trained card weights in-repo; a COCO model won't see
- * playing cards. Baseline+edges is reliable on a phone without hosting a model.
+ * Strategy (in order):
+ * 1) Zone score vs empty baseline (mean/std/edge) — reliable presence
+ * 2) Pixel diff blob → tighter bbox when possible
+ * 3) Without baseline: bright + edge fallback
  */
 export class CardDetector {
   private baselines = new Map<ZoneId, ZoneBaseline>();
+  private lastScores: ZoneScore[] = [];
 
   clearBaselines(): void {
     this.baselines.clear();
+    this.lastScores = [];
   }
 
   hasBaselines(): boolean {
     return this.baselines.size > 0;
   }
 
-  /**
-   * Capture empty-table baselines for each calibrated zone.
-   * Call while the zones have NO cards.
-   */
+  getLastScores(): ZoneScore[] {
+    return this.lastScores;
+  }
+
   captureBaselines(frame: ImageData, calibration: CalibrationData): void {
     this.baselines.clear();
     const zoneIds = (Object.keys(calibration.zones) as ZoneId[]).filter(
@@ -46,10 +54,9 @@ export class CardDetector {
     for (const zone of zoneIds) {
       const tableRect = calibration.zones[zone];
       if (!tableRect || tableRect.w < 8 || tableRect.h < 8) continue;
-      const padded = padRect(tableRect, calibration.manualImageZones ? 0.02 : 0.08);
       const imageRect = calibration.manualImageZones
-        ? padded
-        : tableRectToImage(padded, calibration);
+        ? tableRect
+        : tableRectToImage(tableRect, calibration);
       const clamped = clampRect(imageRect, frame.width, frame.height);
       if (clamped.w < 8 || clamped.h < 8) continue;
       this.baselines.set(zone, sampleBaseline(frame, clamped, zone));
@@ -61,11 +68,11 @@ export class CardDetector {
     calibration: CalibrationData | null,
     zonesFilter?: ZoneId[],
   ): DetectionCandidate[] {
+    this.lastScores = [];
     if (!calibration) {
-      return this.detectInRect(
+      return this.detectBrightFallback(
         frame,
         { x: 0, y: 0, w: frame.width, h: frame.height },
-        null,
         null,
       );
     }
@@ -74,77 +81,89 @@ export class CardDetector {
       zonesFilter ?? (Object.keys(calibration.zones) as ZoneId[])
     ).filter((z) => !z.startsWith('BET_'));
 
-    const padFrac = calibration.manualImageZones ? 0.04 : 0.1;
     const results: DetectionCandidate[] = [];
 
     for (const zone of zoneIds) {
       const tableRect = calibration.zones[zone];
       if (!tableRect || tableRect.w < 8 || tableRect.h < 8) continue;
-      const padded = padRect(tableRect, padFrac);
+
+      // ALWAYS use exact calibrated rect (same as baseline capture)
       const imageRect = calibration.manualImageZones
-        ? padded
-        : tableRectToImage(padded, calibration);
+        ? tableRect
+        : tableRectToImage(tableRect, calibration);
+      const clamped = clampRect(imageRect, frame.width, frame.height);
+      if (clamped.w < 12 || clamped.h < 12) continue;
+
       const baseline = this.baselines.get(zone) ?? null;
-      const local = this.detectInRect(frame, imageRect, zone, baseline);
-      results.push(...local);
+
+      if (baseline) {
+        // Re-bind to exact baseline ROI (pixel-aligned)
+        const roi = clampRect(baseline.roi, frame.width, frame.height);
+        const scored = scoreAgainstBaseline(frame, roi, baseline);
+        this.lastScores.push({
+          zone,
+          score: scored.score,
+          meanDiff: scored.meanDiff,
+          present: scored.present,
+        });
+
+        if (!scored.present) continue;
+
+        // Prefer tight bbox from diff; else whole zone
+        const tight = diffContentBBox(frame, roi, baseline);
+        const bbox = tight ?? {
+          x: roi.x + roi.w * 0.08,
+          y: roi.y + roi.h * 0.08,
+          w: roi.w * 0.84,
+          h: roi.h * 0.84,
+        };
+        const ar = bbox.h / (bbox.w || 1);
+        results.push(makeDet(bbox, zone, bbox.w * bbox.h, ar, scored.score));
+      } else {
+        const local = this.detectBrightFallback(frame, clamped, zone);
+        const present = local.length > 0;
+        this.lastScores.push({
+          zone,
+          score: present ? 20 : 0,
+          meanDiff: 0,
+          present,
+        });
+        results.push(...local);
+      }
     }
-    return nms(results, 0.35);
+
+    return nms(results, 0.4);
   }
 
-  private detectInRect(
+  private detectBrightFallback(
     frame: ImageData,
     roi: Rect,
     zone: ZoneId | null,
-    baseline: ZoneBaseline | null,
   ): DetectionCandidate[] {
     const clamped = clampRect(roi, frame.width, frame.height);
     if (clamped.w < 12 || clamped.h < 12) return [];
 
-    let mask: Uint8Array;
-    if (baseline) {
-      mask = buildDiffMask(frame, clamped, baseline);
-      // Soft-OR edge mask so white-on-white / similar luma still pops
-      const edge = buildEdgeMask(frame, clamped);
-      orInto(mask, edge);
-    } else {
-      const bright = buildCardMask(frame, clamped);
-      const edge = buildEdgeMask(frame, clamped);
-      mask = bright;
-      orInto(mask, edge);
-    }
-
-    mask = morphClose(mask, clamped.w, clamped.h);
-
-    const components = connectedComponents(mask, clamped.w, clamped.h);
+    const mask = buildCardMask(frame, clamped);
+    const edge = buildEdgeMask(frame, clamped);
+    orInto(mask, edge);
+    const closed = morphClose(mask, clamped.w, clamped.h);
+    const components = connectedComponents(closed, clamped.w, clamped.h);
     const out: DetectionCandidate[] = [];
-    const minArea = Math.max(60, clamped.w * clamped.h * 0.012);
-    const maxArea = clamped.w * clamped.h * 0.98;
+    const minArea = Math.max(40, clamped.w * clamped.h * 0.02);
 
     for (const c of components) {
-      if (c.area < minArea || c.area > maxArea) continue;
+      if (c.area < minArea) continue;
       const bbox: Rect = {
         x: clamped.x + c.minX,
         y: clamped.y + c.minY,
         w: c.maxX - c.minX + 1,
         h: c.maxY - c.minY + 1,
       };
-      if (bbox.w < 10 || bbox.h < 10) continue;
+      if (bbox.w < 8 || bbox.h < 8) continue;
       const ar = bbox.h / (bbox.w || 1);
-      if (ar < 0.3 || ar > 3.5) continue;
-
-      const fill = c.area / (bbox.w * bbox.h || 1);
-      if (fill < 0.18) continue;
-
-      out.push(makeDet(bbox, zone, c.area, ar));
+      if (ar < 0.25 || ar > 4) continue;
+      out.push(makeDet(bbox, zone, c.area, ar, 10));
     }
-
-    // Zone-level occupancy: if mean abs-diff is high but blobs fragmented,
-    // still report the bounding box of all changed pixels.
-    if (out.length === 0 && baseline) {
-      const occ = occupancyBBox(frame, clamped, baseline);
-      if (occ) out.push(makeDet(occ.bbox, zone, occ.area, occ.ar));
-    }
-
     return out;
   }
 }
@@ -154,6 +173,7 @@ function makeDet(
   zone: ZoneId | null,
   area: number,
   ar: number,
+  _score = 0,
 ): DetectionCandidate {
   return {
     id: `det_${Math.round(bbox.x)}_${Math.round(bbox.y)}`,
@@ -169,12 +189,6 @@ function makeDet(
       { x: bbox.x, y: bbox.y + bbox.h },
     ],
   };
-}
-
-function padRect(r: Rect, frac: number): Rect {
-  const px = r.w * frac;
-  const py = r.h * frac;
-  return { x: r.x - px, y: r.y - py, w: r.w + 2 * px, h: r.h + 2 * py };
 }
 
 function tableRectToImage(r: Rect, cal: CalibrationData): Rect {
@@ -202,142 +216,187 @@ function clampRect(r: Rect, w: number, h: number): Rect {
   return { x, y, w: Math.max(0, x2 - x), h: Math.max(0, y2 - y) };
 }
 
+function lumaAt(frame: ImageData, x: number, y: number): number {
+  const si = (y * frame.width + x) * 4;
+  return (
+    0.299 * frame.data[si] +
+    0.587 * frame.data[si + 1] +
+    0.114 * frame.data[si + 2]
+  );
+}
+
 function sampleBaseline(
   frame: ImageData,
   roi: Rect,
   zone: ZoneId,
 ): ZoneBaseline {
   const stride = 2;
-  const bw = Math.ceil(roi.w / stride);
-  const bh = Math.ceil(roi.h / stride);
+  const bw = Math.max(1, Math.ceil(roi.w / stride));
+  const bh = Math.max(1, Math.ceil(roi.h / stride));
   const luma = new Float32Array(bw * bh);
   let sum = 0;
+  let sumSq = 0;
+  let edgeSum = 0;
+  let edgeN = 0;
   let n = 0;
+
   for (let by = 0; by < bh; by++) {
     for (let bx = 0; bx < bw; bx++) {
       const x = Math.min(roi.w - 1, bx * stride);
       const y = Math.min(roi.h - 1, by * stride);
-      const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const L =
-        0.299 * frame.data[si] +
-        0.587 * frame.data[si + 1] +
-        0.114 * frame.data[si + 2];
+      const L = lumaAt(frame, roi.x + x, roi.y + y);
       luma[by * bw + bx] = L;
       sum += L;
+      sumSq += L * L;
       n++;
     }
   }
-  return { zone, roi: { ...roi }, luma, bw, bh, meanLuma: n ? sum / n : 0 };
+
+  for (let y = 2; y < roi.h - 2; y += 4) {
+    for (let x = 2; x < roi.w - 2; x += 4) {
+      const gx =
+        Math.abs(
+          lumaAt(frame, roi.x + x + 2, roi.y + y) -
+            lumaAt(frame, roi.x + x - 2, roi.y + y),
+        );
+      const gy =
+        Math.abs(
+          lumaAt(frame, roi.x + x, roi.y + y + 2) -
+            lumaAt(frame, roi.x + x, roi.y + y - 2),
+        );
+      edgeSum += gx + gy;
+      edgeN++;
+    }
+  }
+
+  const mean = n ? sum / n : 0;
+  const variance = n ? Math.max(0, sumSq / n - mean * mean) : 0;
+  return {
+    zone,
+    roi: { ...roi },
+    luma,
+    bw,
+    bh,
+    meanLuma: mean,
+    stdLuma: Math.sqrt(variance),
+    edgeMean: edgeN ? edgeSum / edgeN : 0,
+  };
 }
 
-/**
- * Pixel-wise abs luma diff vs empty baseline.
- * Threshold adapts to baseline noise (MAD of a sparse sample).
- */
-function buildDiffMask(
+function scoreAgainstBaseline(
   frame: ImageData,
   roi: Rect,
   baseline: ZoneBaseline,
-): Uint8Array {
-  const mask = new Uint8Array(roi.w * roi.h);
-  const { luma, bw, bh } = baseline;
+): { score: number; meanDiff: number; present: boolean } {
+  const { luma, bw, bh, meanLuma, stdLuma, edgeMean } = baseline;
   const strideX = roi.w / bw;
   const strideY = roi.h / bh;
 
-  // Estimate noise from a sparse sample of diffs (assumes mostly empty or card)
-  const samples: number[] = [];
-  for (let by = 0; by < bh; by += 2) {
-    for (let bx = 0; bx < bw; bx += 2) {
-      const x = Math.min(roi.w - 1, Math.floor(bx * strideX));
-      const y = Math.min(roi.h - 1, Math.floor(by * strideY));
-      const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const L =
-        0.299 * frame.data[si] +
-        0.587 * frame.data[si + 1] +
-        0.114 * frame.data[si + 2];
-      samples.push(Math.abs(L - luma[by * bw + bx]));
-    }
-  }
-  samples.sort((a, b) => a - b);
-  const med = samples[Math.floor(samples.length * 0.5)] ?? 8;
-  // Card change is typically >> felt noise; keep thr low but above noise
-  const thr = Math.max(18, Math.min(42, med * 2.8 + 10));
-
-  for (let y = 0; y < roi.h; y++) {
-    for (let x = 0; x < roi.w; x++) {
-      const bx = Math.min(bw - 1, Math.floor(x / strideX));
-      const by = Math.min(bh - 1, Math.floor(y / strideY));
-      const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const L =
-        0.299 * frame.data[si] +
-        0.587 * frame.data[si + 1] +
-        0.114 * frame.data[si + 2];
-      const d = Math.abs(L - luma[by * bw + bx]);
-      if (d >= thr) mask[y * roi.w + x] = 1;
-    }
-  }
-  return mask;
-}
-
-/** Soft occupancy bbox when change is spread out. */
-function occupancyBBox(
-  frame: ImageData,
-  roi: Rect,
-  baseline: ZoneBaseline,
-): { bbox: Rect; area: number; ar: number } | null {
-  const { luma, bw, bh } = baseline;
-  const strideX = roi.w / bw;
-  const strideY = roi.h / bh;
-  let sumDiff = 0;
+  let sum = 0;
+  let sumSq = 0;
+  let sumAbsDiff = 0;
   let changed = 0;
-  let minX = roi.w;
-  let minY = roi.h;
-  let maxX = 0;
-  let maxY = 0;
-  const thr = 22;
+  let n = 0;
+  let edgeSum = 0;
+  let edgeN = 0;
+  const thr = Math.max(10, stdLuma * 1.5 + 8);
 
   for (let by = 0; by < bh; by++) {
     for (let bx = 0; bx < bw; bx++) {
       const x = Math.min(roi.w - 1, Math.floor(bx * strideX));
       const y = Math.min(roi.h - 1, Math.floor(by * strideY));
-      const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const L =
-        0.299 * frame.data[si] +
-        0.587 * frame.data[si + 1] +
-        0.114 * frame.data[si + 2];
-      const d = Math.abs(L - luma[by * bw + bx]);
-      sumDiff += d;
-      if (d >= thr) {
-        changed++;
-        minX = Math.min(minX, x);
-        minY = Math.min(minY, y);
-        maxX = Math.max(maxX, x);
-        maxY = Math.max(maxY, y);
-      }
+      const L = lumaAt(frame, roi.x + x, roi.y + y);
+      const base = luma[by * bw + bx];
+      const d = Math.abs(L - base);
+      sum += L;
+      sumSq += L * L;
+      sumAbsDiff += d;
+      if (d >= thr) changed++;
+      n++;
     }
   }
 
-  const meanDiff = sumDiff / (bw * bh || 1);
-  const changeFrac = changed / (bw * bh || 1);
-  // Need a clear change covering a meaningful part of the zone
-  if (meanDiff < 12 || changeFrac < 0.06) return null;
+  for (let y = 2; y < roi.h - 2; y += 4) {
+    for (let x = 2; x < roi.w - 2; x += 4) {
+      const gx =
+        Math.abs(
+          lumaAt(frame, roi.x + x + 2, roi.y + y) -
+            lumaAt(frame, roi.x + x - 2, roi.y + y),
+        );
+      const gy =
+        Math.abs(
+          lumaAt(frame, roi.x + x, roi.y + y + 2) -
+            lumaAt(frame, roi.x + x, roi.y + y - 2),
+        );
+      edgeSum += gx + gy;
+      edgeN++;
+    }
+  }
+
+  const mean = n ? sum / n : 0;
+  const variance = n ? Math.max(0, sumSq / n - mean * mean) : 0;
+  const std = Math.sqrt(variance);
+  const meanDiff = Math.abs(mean - meanLuma);
+  const mad = n ? sumAbsDiff / n : 0;
+  const changeFrac = n ? changed / n : 0;
+  const curEdge = edgeN ? edgeSum / edgeN : 0;
+  const edgeBoost = Math.max(0, curEdge - edgeMean);
+
+  // Composite score — any strong cue triggers presence
+  const score =
+    meanDiff * 1.2 +
+    mad * 0.9 +
+    Math.abs(std - stdLuma) * 0.6 +
+    edgeBoost * 0.35 +
+    changeFrac * 40;
+
+  // Very low bar: a white card on felt easily exceeds 15–40
+  const present = score >= 7 || meanDiff >= 6 || changeFrac >= 0.05 || mad >= 9;
+
+  return { score, meanDiff, present };
+}
+
+function diffContentBBox(
+  frame: ImageData,
+  roi: Rect,
+  baseline: ZoneBaseline,
+): Rect | null {
+  const { luma, bw, bh, stdLuma } = baseline;
+  const strideX = roi.w / bw;
+  const strideY = roi.h / bh;
+  const thr = Math.max(12, stdLuma * 1.5 + 10);
+  let minX = roi.w;
+  let minY = roi.h;
+  let maxX = 0;
+  let maxY = 0;
+  let changed = 0;
+
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      const x = Math.min(roi.w - 1, Math.floor(bx * strideX));
+      const y = Math.min(roi.h - 1, Math.floor(by * strideY));
+      const L = lumaAt(frame, roi.x + x, roi.y + y);
+      if (Math.abs(L - luma[by * bw + bx]) < thr) continue;
+      changed++;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+  }
+
+  if (changed < Math.max(4, bw * bh * 0.03)) return null;
   if (maxX <= minX || maxY <= minY) return null;
 
-  const pad = 2;
-  const bbox: Rect = {
+  const pad = 3;
+  return {
     x: roi.x + Math.max(0, minX - pad),
     y: roi.y + Math.max(0, minY - pad),
     w: Math.min(roi.w, maxX - minX + 1 + pad * 2),
     h: Math.min(roi.h, maxY - minY + 1 + pad * 2),
   };
-  const ar = bbox.h / (bbox.w || 1);
-  if (ar < 0.25 || ar > 4) return null;
-  return { bbox, area: bbox.w * bbox.h * changeFrac, ar };
 }
 
-/**
- * Fast gradient edge mask (stride-2) — cards have strong borders vs soft felt.
- */
 function buildEdgeMask(frame: ImageData, roi: Rect): Uint8Array {
   const w = roi.w;
   const h = roi.h;
@@ -347,18 +406,16 @@ function buildEdgeMask(frame: ImageData, roi: Rect): Uint8Array {
 
   for (let y = step; y < h - step; y += step) {
     for (let x = step; x < w - step; x += step) {
-      const c = lumaAt(frame, roi.x + x, roi.y + y);
       const l = lumaAt(frame, roi.x + x - step, roi.y + y);
       const r = lumaAt(frame, roi.x + x + step, roi.y + y);
       const u = lumaAt(frame, roi.x + x, roi.y + y - step);
       const d = lumaAt(frame, roi.x + x, roi.y + y + step);
-      const m = Math.abs(r - l) + Math.abs(d - u);
-      mags.push(m);
+      mags.push(Math.abs(r - l) + Math.abs(d - u));
     }
   }
   mags.sort((a, b) => a - b);
   const p60 = mags[Math.floor(mags.length * 0.6)] ?? 20;
-  const thr = Math.max(28, p60 * 1.8);
+  const thr = Math.max(22, p60 * 1.6);
 
   for (let y = step; y < h - step; y += step) {
     for (let x = step; x < w - step; x += step) {
@@ -378,26 +435,11 @@ function buildEdgeMask(frame: ImageData, roi: Rect): Uint8Array {
   return morph(morph(mask, w, h, true), w, h, true);
 }
 
-function lumaAt(frame: ImageData, x: number, y: number): number {
-  const si = (y * frame.width + x) * 4;
-  return (
-    0.299 * frame.data[si] +
-    0.587 * frame.data[si + 1] +
-    0.114 * frame.data[si + 2]
-  );
-}
-
 function orInto(a: Uint8Array, b: Uint8Array): void {
   const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    if (b[i]) a[i] = 1;
-  }
+  for (let i = 0; i < n; i++) if (b[i]) a[i] = 1;
 }
 
-/**
- * Adaptive card mask (fallback without baseline):
- * bright outliers vs local felt.
- */
 function buildCardMask(frame: ImageData, roi: Rect): Uint8Array {
   const mask = new Uint8Array(roi.w * roi.h);
   const samples: number[] = [];
@@ -405,32 +447,17 @@ function buildCardMask(frame: ImageData, roi: Rect): Uint8Array {
 
   for (let y = 0; y < roi.h; y += stride * 2) {
     for (let x = 0; x < roi.w; x += stride * 2) {
-      const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const L =
-        0.299 * frame.data[si] +
-        0.587 * frame.data[si + 1] +
-        0.114 * frame.data[si + 2];
-      samples.push(L);
+      samples.push(lumaAt(frame, roi.x + x, roi.y + y));
     }
   }
-
   samples.sort((a, b) => a - b);
-  // Use low percentile as felt — if a card already fills the zone this fails,
-  // which is why baseline mode is preferred.
-  const p25 = samples[Math.floor(samples.length * 0.25)] ?? 70;
-  const thr = p25 + 22;
-  const absMin = Math.min(100, thr);
+  const p20 = samples[Math.floor(samples.length * 0.2)] ?? 60;
+  const thr = p20 + 18;
 
   for (let y = 0; y < roi.h; y += stride) {
     for (let x = 0; x < roi.w; x += stride) {
-      const si = ((roi.y + y) * frame.width + (roi.x + x)) * 4;
-      const r = frame.data[si];
-      const g = frame.data[si + 1];
-      const b = frame.data[si + 2];
-      const L = 0.299 * r + 0.587 * g + 0.114 * b;
-      const isStrongGreen = g > r + 18 && g > b + 14 && L < 190;
-      const isCard = !isStrongGreen && L >= absMin && L >= thr;
-      if (!isCard) continue;
+      const L = lumaAt(frame, roi.x + x, roi.y + y);
+      if (L < thr) continue;
       for (let dy = 0; dy < stride && y + dy < roi.h; dy++) {
         for (let dx = 0; dx < stride && x + dx < roi.w; dx++) {
           mask[(y + dy) * roi.w + (x + dx)] = 1;
@@ -438,14 +465,11 @@ function buildCardMask(frame: ImageData, roi: Rect): Uint8Array {
       }
     }
   }
-
   return morphClose(mask, roi.w, roi.h);
 }
 
 function morphClose(mask: Uint8Array, w: number, h: number): Uint8Array {
-  let m = morph(mask, w, h, true);
-  m = morph(m, w, h, true);
-  return morph(m, w, h, false);
+  return morph(morph(morph(mask, w, h, true), w, h, true), w, h, false);
 }
 
 function morph(mask: Uint8Array, w: number, h: number, dilate: boolean): Uint8Array {
@@ -565,7 +589,12 @@ export function zoneForPoint(
   let bestDist = Infinity;
   for (const [zone, rect] of Object.entries(calibration.zones)) {
     if (!rect || zone.startsWith('BET_')) continue;
-    const expanded = padRect(rect, 0.06);
+    const expanded = {
+      x: rect.x - rect.w * 0.06,
+      y: rect.y - rect.h * 0.06,
+      w: rect.w * 1.12,
+      h: rect.h * 1.12,
+    };
     if (pointInRect(tablePt, expanded)) {
       if (pointInRect(tablePt, rect)) return zone as ZoneId;
       const cx = rect.x + rect.w / 2;
@@ -584,26 +613,5 @@ export function zoneForRect(
   bbox: Rect,
   calibration: CalibrationData,
 ): ZoneId | null {
-  const pts = [
-    { x: bbox.x, y: bbox.y },
-    { x: bbox.x + bbox.w, y: bbox.y },
-    { x: bbox.x + bbox.w, y: bbox.y + bbox.h },
-    { x: bbox.x, y: bbox.y + bbox.h },
-    centroid(bbox),
-  ];
-  const votes = new Map<ZoneId, number>();
-  for (const p of pts) {
-    const z = zoneForPoint(p, calibration);
-    if (!z) continue;
-    votes.set(z, (votes.get(z) ?? 0) + 1);
-  }
-  let best: ZoneId | null = null;
-  let bestN = 0;
-  for (const [z, n] of votes) {
-    if (n > bestN) {
-      bestN = n;
-      best = z;
-    }
-  }
-  return best ?? zoneForPoint(centroid(bbox), calibration);
+  return zoneForPoint(centroid(bbox), calibration);
 }
