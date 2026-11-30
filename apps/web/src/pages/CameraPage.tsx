@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import type { GameState, ZoneId } from '@bk/shared';
 import {
+  MarkerDetector,
   VisionPipeline,
   ZonePresenceTracker,
   normalizeRect,
@@ -13,6 +14,32 @@ import { useSessionSocket } from '../hooks/useSessionSocket';
 import { type VisionZoneKey } from '../vision/visionApi';
 import { YoloZoneIdentity } from '../vision/yoloZoneIdentity';
 import { prettyCardCode } from '../vision/yoloCards';
+import { announceCardOnce, clearAnnouncedCards } from '../vision/announceCard';
+
+function seatZone(seat: number): ZoneKey | null {
+  if (seat === 1) return 'PLAYER_1';
+  if (seat === 2) return 'PLAYER_2';
+  if (seat === 3) return 'PLAYER_3';
+  return null;
+}
+
+function focusZoneFromState(state: GameState | null): ZoneKey | null {
+  if (!state) return null;
+  if (state.phase === 'PLAYER_TURN' && state.activeSeat) {
+    return seatZone(state.activeSeat);
+  }
+  if (state.phase === 'INITIAL_DEAL') {
+    const n = state.players.length;
+    const totalSlots = n + 1;
+    const index = state.dealOrderIndex;
+    if (index >= totalSlots * 2) return 'DEALER';
+    const slot = index % totalSlots;
+    if (slot < n) return seatZone(state.players[slot].seat);
+    return 'DEALER';
+  }
+  if (state.phase === 'DEALER_TURN') return 'DEALER';
+  return null;
+}
 
 /** True when deal order expects the face-down banque hole card next. */
 function expectsDealerHole(state: GameState | null): boolean {
@@ -79,6 +106,9 @@ export function CameraPage() {
     }),
   );
   const yoloIdRef = useRef(new YoloZoneIdentity());
+  const markerRef = useRef(new MarkerDetector());
+  const markerCooldownRef = useRef<Record<string, number>>({});
+  const markerFrameRef = useRef(0);
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
   const phaseRef = useRef<AppPhase>('SETUP');
   const prevPresence = useRef<Partial<Record<ZoneKey, PresencePhase>>>({});
@@ -114,8 +144,15 @@ export function CameraPage() {
   const [yoloOk, setYoloOk] = useState(false);
   const [yoloEp, setYoloEp] = useState('');
 
-  const { connected, state: gameState, emitCalibration, emitMetrics, emitDealer, emitCard } =
-    useSessionSocket(sessionId.toUpperCase(), 'CAMERA');
+  const {
+    connected,
+    state: gameState,
+    emitCalibration,
+    emitMetrics,
+    emitDealer,
+    emitCard,
+    emitMarker,
+  } = useSessionSocket(sessionId.toUpperCase(), 'CAMERA');
 
   useEffect(() => {
     gameStateRef.current = gameState;
@@ -130,8 +167,12 @@ export function CameraPage() {
         trackingId,
       });
     };
+    yoloIdRef.current.onCardConfirmed = (id, label) => {
+      announceCardOnce(id, label);
+    };
     return () => {
       yoloIdRef.current.onHiddenHole = null;
+      yoloIdRef.current.onCardConfirmed = null;
     };
   }, [emitCard]);
 
@@ -310,6 +351,8 @@ export function CameraPage() {
 
   const resetVisualRound = useCallback(() => {
     yoloIdRef.current.clearAll();
+    clearAnnouncedCards();
+    markerCooldownRef.current = {};
     prevPresence.current = {};
     presenceLocked.current = {};
     presenceLogRef.current = [];
@@ -522,6 +565,7 @@ export function CameraPage() {
           }
         }
         const holeExpected = expectsDealerHole(gameStateRef.current);
+        const focusZ = focusZoneFromState(gameStateRef.current);
         if (presentForYolo.length && yoloIdRef.current.ready) {
           const allCalibrated: Array<{ zone: ZoneKey; rect: Rect }> = [];
           for (const key of ZONE_ORDER) {
@@ -534,7 +578,47 @@ export function CameraPage() {
             onYoloCard,
             allCalibrated,
             holeExpected,
+            focusZ,
           );
+        }
+
+        // RED=STAND / BLUE=HIT — only active player zone, short confirm + cooldown
+        markerFrameRef.current += 1;
+        const gs = gameStateRef.current;
+        if (
+          gs?.phase === 'PLAYER_TURN' &&
+          gs.activeSeat &&
+          markerFrameRef.current % 2 === 0
+        ) {
+          const activeZ = seatZone(gs.activeSeat);
+          if (activeZ && zmap[activeZ] && !awaitAbsentRef.current[activeZ]) {
+            const { red, blue } = markerRef.current.detectInZones(frame, [
+              { zone: activeZ, rect: zmap[activeZ]! },
+            ]);
+            const nowMs = Date.now();
+            const tryEmit = (
+              color: 'RED' | 'BLUE',
+              action: 'STAND' | 'HIT',
+              list: typeof red,
+            ) => {
+              const hit = list.find((d) => d.zone === activeZ);
+              if (!hit) return;
+              const key = `${activeZ}:${action}`;
+              const last = markerCooldownRef.current[key] ?? 0;
+              if (nowMs - last < 2200) return;
+              markerCooldownRef.current[key] = nowMs;
+              emitMarker({
+                zone: activeZ,
+                color,
+                action,
+                confidence: 0.9,
+                trackingId: hit.id,
+              });
+              logPresence(activeZ, `${color} → ${action}`);
+            };
+            tryEmit('RED', 'STAND', red);
+            tryEmit('BLUE', 'HIT', blue);
+          }
         }
 
         // BANQUE hole face-down: presence grows vs snapshot when hole is expected
@@ -560,7 +644,7 @@ export function CameraPage() {
             const scoreUp = (dealerSnap.score ?? 0) >= hw.baseScore + 6;
             if (blobUp || scoreUp) hw.upFrames += 1;
             else hw.upFrames = Math.max(0, hw.upFrames - 1);
-            if (hw.upFrames >= 5) {
+            if (hw.upFrames >= 3) {
               const view = yoloIdRef.current.markDealerHiddenHole();
               emitCard({
                 zone: 'DEALER',
@@ -707,6 +791,7 @@ export function CameraPage() {
     logPresence,
     logIdentity,
     emitCard,
+    emitMarker,
     sessionId,
     emitMetrics,
     fps,

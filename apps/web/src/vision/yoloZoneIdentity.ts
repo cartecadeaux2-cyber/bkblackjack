@@ -67,17 +67,37 @@ export interface YoloIdentityConfig {
 
 const DEFAULTS: YoloIdentityConfig = {
   detectConf: 0.25,
-  voteConf: 0.34,
-  confirmConf: 0.4,
-  confirmHits: 3,
-  windowSize: 7,
+  voteConf: 0.36,
+  confirmConf: 0.44,
+  confirmHits: 4,
+  windowSize: 9,
   minIoU: 0.25,
   matchIoU: 0.22,
   matchCenterFrac: 0.55,
   mediumExtraHits: 2,
-  mediumConfMax: 0.55,
+  mediumConfMax: 0.58,
   removeAfterMisses: 5,
 };
+
+/** Ranks that YOLO often swaps — need a clearer vote margin */
+const CONFUSABLE_RANKS: Array<[string, string]> = [
+  ['6', '8'],
+  ['8', '9'],
+  ['6', '9'],
+  ['7', 'A'],
+  ['2', '7'],
+  ['5', '6'],
+  ['4', 'A'],
+];
+
+function ranksConfused(labelA: string, labelB: string): boolean {
+  const ra = labelA.replace(/[SHDC]$/, '');
+  const rb = labelB.replace(/[SHDC]$/, '');
+  if (ra === rb) return false;
+  return CONFUSABLE_RANKS.some(
+    ([x, y]) => (ra === x && rb === y) || (ra === y && rb === x),
+  );
+}
 
 /**
  * Presence stays in ZonePresenceTracker.
@@ -99,6 +119,10 @@ export class YoloZoneIdentity {
   private lastInferMs = 0;
   /** Camera wires emitCard(HIDDEN) here — DEALER hole only */
   onHiddenHole: ((trackingId: string) => void) | null = null;
+  /** Fired once per cardInstanceId when rank is confirmed (voice + UI) */
+  onCardConfirmed:
+    | ((cardInstanceId: string, label: string, zone: ZoneKey) => void)
+    | null = null;
 
   constructor(cfg: Partial<YoloIdentityConfig> = {}) {
     this.cfg = { ...DEFAULTS, ...cfg };
@@ -190,6 +214,8 @@ export class YoloZoneIdentity {
     allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
     /** When true, DEALER may confirm a second unlabeled card as face-down hole (??) */
     allowDealerHole?: boolean,
+    /** Prefer refining this zone first (active seat / deal target) */
+    focusZone?: ZoneKey | null,
   ): void {
     if (this.busy || !this.model.ready || !presentZones.length) return;
     this.busy = true;
@@ -200,6 +226,7 @@ export class YoloZoneIdentity {
       onUpdate,
       allZones,
       allowDealerHole === true,
+      focusZone ?? null,
     ).finally(() => {
       this.busy = false;
     });
@@ -326,12 +353,20 @@ export class YoloZoneIdentity {
     ) => void,
     allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
     allowDealerHole = false,
+    focusZone: ZoneKey | null = null,
   ): Promise<void> {
     this.rememberRects(presentZones, allZones);
 
+    // Focus zone first — same detections, just process order
+    const orderedPresent = [...presentZones].sort((a, b) => {
+      if (a.zone === focusZone) return -1;
+      if (b.zone === focusZone) return 1;
+      return 0;
+    });
+
     const hits = await this.model.detectZones(
       frame,
-      presentZones.map((z) => ({ zone: z.zone as ZoneId, rect: z.rect })),
+      orderedPresent.map((z) => ({ zone: z.zone as ZoneId, rect: z.rect })),
     );
     this.lastInferMs = this.model.getLastDebug()?.inferenceMs ?? 0;
 
@@ -372,10 +407,17 @@ export class YoloZoneIdentity {
     }
 
     // Update tracks for present zones + any zone that received remapped hits
-    const zonesToProcess = new Set<ZoneKey>(presentZones.map((z) => z.zone));
+    const zonesToProcess = new Set<ZoneKey>(orderedPresent.map((z) => z.zone));
     for (const z of byZone.keys()) zonesToProcess.add(z);
+    const processOrder = [...zonesToProcess].sort((a, b) => {
+      if (a === focusZone) return -1;
+      if (b === focusZone) return 1;
+      return 0;
+    });
 
-    for (const zone of zonesToProcess) {
+    let refineBudget = 2; // max tight card crops per frame (perf)
+
+    for (const zone of processOrder) {
       const zoneRect = this.zoneRects.get(zone);
       if (!zoneRect) continue;
       const t = this.trackOf(zone);
@@ -494,6 +536,30 @@ export class YoloZoneIdentity {
       for (const inst of t.instances) {
         // Never re-decide a confirmed / face-down card
         if (inst.confirmedLabel || inst.faceDown) continue;
+
+        // Tight crop re-read for unconfirmed cards (esp. focus zone)
+        if (
+          refineBudget > 0 &&
+          inst.missStreak === 0 &&
+          inst.bbox.w > 8 &&
+          (zone === focusZone || !focusZone || refineBudget > 1)
+        ) {
+          refineBudget -= 1;
+          const refined = await this.model.refineCardCrop(
+            frame,
+            inst.bbox,
+            zone as ZoneId,
+          );
+          if (refined && refined.confidence >= this.cfg.voteConf) {
+            inst.bbox = { ...refined.bbox };
+            this.pushObs(inst, {
+              label: refined.label,
+              conf: refined.confidence,
+              bbox: { ...refined.bbox },
+            });
+          }
+        }
+
         const decision = this.decideInstance(inst);
         if (decision.kind === 'confirm') {
           inst.confirmedLabel = decision.label;
@@ -506,6 +572,7 @@ export class YoloZoneIdentity {
               decision.conf,
               inst.id,
             );
+            this.onCardConfirmed?.(inst.id, decision.label, zone);
             confirmedNew = decision.label;
           }
           t.phase = 'CONFIRMED';
@@ -516,7 +583,7 @@ export class YoloZoneIdentity {
           t.instances.some((x) => x.confirmedLabel) &&
           !t.instances.some((x) => x.faceDown) &&
           inst.missStreak === 0 &&
-          inst.window.length >= this.cfg.confirmHits + 2
+          inst.window.length >= Math.max(3, this.cfg.confirmHits - 1)
         ) {
           // Second banque card present but no stable rank → face-down hole (??)
           const labeled = inst.window.filter(
@@ -609,10 +676,18 @@ export class YoloZoneIdentity {
         ? this.cfg.confirmHits + this.cfg.mediumExtraHits
         : this.cfg.confirmHits;
 
+    const secondLabel = ranked[1]?.[0];
+    const confused =
+      secondLabel && ranksConfused(bestLabel, secondLabel) ? true : false;
+    const needVotes = confused ? need + 2 : need;
+
     if (second && second.n >= best.n - 1 && second.n >= 2) {
-      return { kind: 'unknown' };
+      return { kind: confused ? 'identifying' : 'unknown' };
     }
-    if (second && second.n >= Math.ceil(need * 0.66) && best.n < need) {
+    if (confused && second && second.n >= 2 && best.n < second.n + 2) {
+      return { kind: 'identifying' };
+    }
+    if (second && second.n >= Math.ceil(needVotes * 0.66) && best.n < needVotes) {
       return { kind: 'identifying' };
     }
 
@@ -624,7 +699,7 @@ export class YoloZoneIdentity {
       }
     }
 
-    if (best.n < need) {
+    if (best.n < needVotes) {
       return avgConf >= this.cfg.voteConf
         ? { kind: 'identifying' }
         : { kind: 'unknown' };
@@ -635,7 +710,7 @@ export class YoloZoneIdentity {
     }
 
     const recentSame = [...hits].reverse().filter((o) => o.label === bestLabel);
-    if (recentSame.length < need) return { kind: 'identifying' };
+    if (recentSame.length < needVotes) return { kind: 'identifying' };
 
     return {
       kind: 'confirm',

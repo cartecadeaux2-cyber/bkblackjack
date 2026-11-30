@@ -11,8 +11,22 @@ export class MarkerDetector {
     frame: ImageData,
     calibration: CalibrationData | null,
   ): { red: DetectionCandidate[]; blue: DetectionCandidate[] } {
-    const red = this.detectColor(frame, calibration, 'RED');
-    const blue = this.detectColor(frame, calibration, 'BLUE');
+    const red = this.detectColor(frame, calibration, 'RED', null);
+    const blue = this.detectColor(frame, calibration, 'BLUE', null);
+    return { red, blue };
+  }
+
+  /**
+   * Scan only given player zone rects (camera path — no calibration rewrite).
+   * RED = STAND, BLUE = HIT. Zone ownership = rect that contains the marker center.
+   */
+  detectInZones(
+    frame: ImageData,
+    zones: Array<{ zone: ZoneId; rect: Rect }>,
+  ): { red: DetectionCandidate[]; blue: DetectionCandidate[] } {
+    const playerZones = zones.filter((z) => z.zone.startsWith('PLAYER_'));
+    const red = this.detectColor(frame, null, 'RED', playerZones);
+    const blue = this.detectColor(frame, null, 'BLUE', playerZones);
     return { red, blue };
   }
 
@@ -20,16 +34,42 @@ export class MarkerDetector {
     frame: ImageData,
     calibration: CalibrationData | null,
     color: 'RED' | 'BLUE',
+    zoneRects: Array<{ zone: ZoneId; rect: Rect }> | null,
   ): DetectionCandidate[] {
     const w = frame.width;
     const h = frame.height;
     const mask = new Uint8Array(w * h);
 
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4;
-        const hsv = rgbToHsv(frame.data[i], frame.data[i + 1], frame.data[i + 2]);
-        mask[y * w + x] = matchesMarker(hsv, color) ? 1 : 0;
+    if (zoneRects?.length) {
+      // Only scan inside player ROIs (fast + no cross-zone false hits)
+      for (const { rect } of zoneRects) {
+        const x0 = Math.max(0, Math.floor(rect.x));
+        const y0 = Math.max(0, Math.floor(rect.y));
+        const x1 = Math.min(w, Math.ceil(rect.x + rect.w));
+        const y1 = Math.min(h, Math.ceil(rect.y + rect.h));
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const i = (y * w + x) * 4;
+            const hsv = rgbToHsv(
+              frame.data[i],
+              frame.data[i + 1],
+              frame.data[i + 2],
+            );
+            mask[y * w + x] = matchesMarker(hsv, color) ? 1 : 0;
+          }
+        }
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const hsv = rgbToHsv(
+            frame.data[i],
+            frame.data[i + 1],
+            frame.data[i + 2],
+          );
+          mask[y * w + x] = matchesMarker(hsv, color) ? 1 : 0;
+        }
       }
     }
 
@@ -43,11 +83,24 @@ export class MarkerDetector {
       if (ar < 0.55 || ar > 1.8) continue; // roughly circular / oval
       const bbox: Rect = { x: c.minX, y: c.minY, w: bw, h: bh };
       const coid = centroid(bbox);
-      const zone: ZoneId | null = calibration
-        ? zoneForPoint(coid, calibration)
-        : null;
+      let zone: ZoneId | null = null;
+      if (zoneRects?.length) {
+        for (const z of zoneRects) {
+          if (
+            coid.x >= z.rect.x &&
+            coid.x <= z.rect.x + z.rect.w &&
+            coid.y >= z.rect.y &&
+            coid.y <= z.rect.y + z.rect.h
+          ) {
+            zone = z.zone;
+            break;
+          }
+        }
+      } else if (calibration) {
+        zone = zoneForPoint(coid, calibration);
+      }
       // Only player zones for actions
-      if (zone && !zone.startsWith('PLAYER_')) continue;
+      if (!zone || !zone.startsWith('PLAYER_')) continue;
       out.push({
         id: `marker_${color}_${bbox.x}_${bbox.y}`,
         bbox,

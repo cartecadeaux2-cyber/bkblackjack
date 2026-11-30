@@ -141,6 +141,62 @@ export class YoloCardModel {
   }
 
   /**
+   * Tight crop around one card bbox → letterbox 320 → YOLO.
+   * Improves rank read (8/9 etc.) without changing zone calibrations.
+   */
+  async refineCardCrop(
+    frame: ImageData,
+    bbox: Rect,
+    zone: ZoneId,
+  ): Promise<YoloCardHit | null> {
+    if (!this.session || !this.ort) return null;
+    const pad = Math.max(10, Math.round(Math.min(bbox.w, bbox.h) * 0.22));
+    // Slight extra top-left for index corner of playing cards
+    const roi = clampRect(
+      {
+        x: bbox.x - pad * 1.15,
+        y: bbox.y - pad * 1.25,
+        w: bbox.w + pad * 2.2,
+        h: bbox.h + pad * 2.3,
+      },
+      frame.width,
+      frame.height,
+    );
+    if (roi.w < 16 || roi.h < 16) return null;
+    try {
+      const crop = cropImageData(frame, roi);
+      const { tensor, scale, padX, padY } = letterboxToTensor(
+        this.ort,
+        crop,
+        this.inputSize,
+      );
+      const inputName = this.session.inputNames[0];
+      const out = await this.session.run({ [inputName]: tensor });
+      const outName = this.session.outputNames[0];
+      const data = out[outName].data as Float32Array;
+      const dims = out[outName].dims;
+      const { hits } = parseYoloV8(
+        data,
+        dims,
+        Math.max(0.18, this.confThr * 0.85),
+        crop.width,
+        crop.height,
+        scale,
+        padX,
+        padY,
+        zone,
+        roi,
+      );
+      if (!hits.length) return null;
+      const kept = nmsHits(hits, this.iouThr);
+      kept.sort((a, b) => b.confidence - a.confidence);
+      return kept[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Run YOLO on each zone ROI (letterboxed to 320), map boxes back to frame.
    */
   async detectZones(
