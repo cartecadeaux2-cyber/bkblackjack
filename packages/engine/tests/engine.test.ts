@@ -40,6 +40,26 @@ describe('BlackjackEngine — full flows', () => {
     expect(results[0].result).toBe('WIN');
   });
 
+  it('auto-reveals hole from peeked physical card on dealer turn', () => {
+    const engine = new BlackjackEngine(
+      cfg([{ seat: 1, name: 'Thomas' }], { dealerSoft17Rule: 'STAND' }),
+    );
+    engine.startRound();
+    engine.receiveCard('PLAYER_1', { rank: '8', suit: 'SPADES' });
+    engine.receiveCard('DEALER', { rank: '10', suit: 'CLUBS' });
+    engine.receiveCard('PLAYER_1', { rank: 'K', suit: 'HEARTS' });
+    // Physical hole card identified at deal — stored hidden + peeked
+    expect(engine.receiveCard('DEALER', { rank: '7', suit: 'DIAMONDS' }).ok).toBe(true);
+    expect(engine.getState().dealer.cards.some((c) => 'hidden' in c && c.hidden)).toBe(true);
+    expect(engine.getState().dealer.holeRevealed).toBe(false);
+
+    expect(engine.applyPlayerAction('STAND').ok).toBe(true);
+    // Dealer turn auto-reveals peek → 17 → RESULT
+    expect(engine.getPhase()).toBe('RESULT');
+    expect(engine.getState().dealer.holeRevealed).toBe(true);
+    expect(engine.getResults()[0].result).toBe('WIN');
+  });
+
   it('ignores HIT for wrong player', () => {
     const engine = new BlackjackEngine(
       cfg([

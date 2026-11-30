@@ -57,6 +57,8 @@ export type EngineCommandResult =
 
 export class BlackjackEngine {
   private state: GameState;
+  /** Internal peek of hole card value (UI stays hidden until dealer turn). */
+  private holePeek: PlayingCard | null = null;
 
   constructor(config: SessionConfig) {
     this.state = BlackjackEngine.createInitialState(config);
@@ -132,6 +134,7 @@ export class BlackjackEngine {
       total: emptyTotal(),
       holeRevealed: false,
     };
+    this.holePeek = null;
     this.state.dealOrderIndex = 0;
     this.state.phase = 'INITIAL_DEAL';
     this.state.activeSeat = null;
@@ -226,12 +229,15 @@ export class BlackjackEngine {
           : expected.hidden
             ? { hidden: true }
             : card;
-      // If hole card expected and camera sent a readable card, store as hidden
-      // (value can be corrected on reveal). If camera sent HIDDEN, keep hidden.
+      // Hole card: store as hidden for UI, keep real value internally for auto-reveal
       if (expected.hidden) {
         this.state.dealer.cards.push({ hidden: true });
-        // stash peek for optional later? We don't invent — on reveal camera re-reads.
-        this.log('CARD', 'Dealer received hole card');
+        if (isPlayingCard(card)) {
+          this.holePeek = card;
+          this.log('CARD', 'Dealer received hole card (hidden, peeked)');
+        } else {
+          this.log('CARD', 'Dealer received hole card');
+        }
       } else {
         if (isHidden(toAdd)) {
           return this.ignore('First dealer card must be visible');
@@ -635,17 +641,23 @@ export class BlackjackEngine {
     this.state.activeSeat = null;
     this.state.activeHandId = null;
     this.state.allowedActions = [];
+    this.state.dealer.status = 'ACTIVE';
+    this.log('TURN', 'Dealer turn');
 
-    if (!anyLive || onlyBjOrBust) {
-      // Still reveal for completeness if hole card
-      this.touch('Tour banque — révélez la carte cachée');
-      this.state.dealer.status = 'ACTIVE';
+    // Auto-reveal from internal peek (camera already saw the physical card at deal)
+    if (this.holePeek && this.state.dealer.cards.some(isHidden)) {
+      const peek = this.holePeek;
+      this.holePeek = null;
+      this.revealHoleCard(peek);
       return;
     }
 
-    this.state.dealer.status = 'ACTIVE';
+    if (!anyLive || onlyBjOrBust) {
+      this.touch('Tour banque — révélez la carte cachée');
+      return;
+    }
+
     this.touch('Tour banque — révélez la carte cachée');
-    this.log('TURN', 'Dealer turn');
   }
 
   revealHoleCard(card: PlayingCard): EngineCommandResult {

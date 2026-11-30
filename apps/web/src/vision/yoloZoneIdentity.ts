@@ -15,44 +15,45 @@ export type IdentityPhase =
 
 export interface ZoneIdentityView {
   phase: IdentityPhase;
-  /** Pretty codes once confirmed, else '…' / 'IDENTITY_UNKNOWN' / 'IDENTIFYING' */
   display: string;
   codes: string[];
 }
 
 interface FrameObs {
-  label: string | null; // null = miss this frame
+  label: string | null;
   conf: number;
   bbox: Rect | null;
 }
 
-interface ZoneTrack {
-  /** Sliding window of recent observations */
+/** One physical card tracked by bbox inside a zone */
+interface CardInstance {
+  id: string;
+  bbox: Rect;
   window: FrameObs[];
-  /** Confirmed physical cards still in the zone (order = enter order) */
-  confirmed: string[];
-  /** Already injected into blackjack this placement */
-  injected: Set<string>;
+  confirmedLabel: string | null;
+  injected: boolean;
+  missStreak: number;
+}
+
+interface ZoneTrack {
+  instances: CardInstance[];
+  nextSeq: number;
   phase: IdentityPhase;
 }
 
 export interface YoloIdentityConfig {
-  /** Raw YOLO floor — below this the hit is ignored entirely */
   detectConf: number;
-  /** Min conf to count toward confirmation */
   voteConf: number;
-  /** Min conf to allow CARD_CONFIRMED */
   confirmConf: number;
-  /** Consecutive agreeing observations required */
   confirmHits: number;
-  /** Window size for majority vote */
   windowSize: number;
-  /** Min IoU between successive boxes of same label */
   minIoU: number;
-  /** Extra hits required when conf is only medium */
+  /** IoU to match a detection to an existing card instance */
+  matchIoU: number;
   mediumExtraHits: number;
-  /** Medium band upper bound */
   mediumConfMax: number;
+  /** Frames without a matching bbox before vision drops the instance */
+  removeAfterMisses: number;
 }
 
 const DEFAULTS: YoloIdentityConfig = {
@@ -62,14 +63,16 @@ const DEFAULTS: YoloIdentityConfig = {
   confirmHits: 3,
   windowSize: 7,
   minIoU: 0.25,
+  matchIoU: 0.28,
   mediumExtraHits: 2,
   mediumConfMax: 0.55,
+  removeAfterMisses: 5,
 };
 
 /**
- * Presence (EMPTY / CARD_PRESENT) stays in ZonePresenceTracker.
- * This module ONLY validates identity and emits CARD_CONFIRMED → blackjack.
- * Never invents a card from a single weak frame.
+ * Presence stays in ZonePresenceTracker.
+ * Here: multi-card bbox instances → confirm → CARD_CONFIRMED → blackjack once.
+ * Removing a physical card clears vision tracking only — never the game hand.
  */
 export class YoloZoneIdentity {
   readonly model: YoloCardModel;
@@ -112,18 +115,26 @@ export class YoloZoneIdentity {
 
   view(zone: ZoneKey): ZoneIdentityView {
     const t = this.tracks.get(zone);
-    if (!t || t.phase === 'EMPTY') {
+    if (!t || !t.instances.length) {
       return { phase: 'EMPTY', display: '…', codes: [] };
     }
-    if (t.confirmed.length) {
+    const live = t.instances.filter((i) => i.missStreak < this.cfg.removeAfterMisses);
+    const codes = live
+      .filter((i) => i.confirmedLabel)
+      .map((i) => i.confirmedLabel!);
+    if (codes.length) {
       return {
         phase: t.phase === 'CONFIRMED' ? 'CONFIRMED' : 'STABLE',
-        display: t.confirmed.map(prettyCardCode).join(' '),
-        codes: [...t.confirmed],
+        display: codes.map(prettyCardCode).join(' '),
+        codes,
       };
     }
+    const anyVotes = live.some((i) => i.window.some((o) => o.label));
     if (t.phase === 'UNKNOWN') {
       return { phase: 'UNKNOWN', display: 'IDENTITY_UNKNOWN', codes: [] };
+    }
+    if (anyVotes || live.length) {
+      return { phase: 'IDENTIFYING', display: 'IDENTIFYING', codes: [] };
     }
     return { phase: 'IDENTIFYING', display: 'IDENTIFYING', codes: [] };
   }
@@ -136,10 +147,6 @@ export class YoloZoneIdentity {
     return this.view(zone).codes;
   }
 
-  /**
-   * Async infer on PRESENT zones only. Never blocks the camera RAF.
-   * onUpdate fires only on CARD_CONFIRMED (new card) or phase display change.
-   */
   tryInfer(
     frame: ImageData,
     presentZones: Array<{ zone: ZoneKey; rect: Rect }>,
@@ -160,12 +167,7 @@ export class YoloZoneIdentity {
   private trackOf(zone: ZoneKey): ZoneTrack {
     let t = this.tracks.get(zone);
     if (!t) {
-      t = {
-        window: [],
-        confirmed: [],
-        injected: new Set(),
-        phase: 'EMPTY',
-      };
+      t = { instances: [], nextSeq: 1, phase: 'EMPTY' };
       this.tracks.set(zone, t);
     }
     return t;
@@ -190,7 +192,7 @@ export class YoloZoneIdentity {
     const byZone = new Map<ZoneKey, YoloCardHit[]>();
     for (const h of hits) {
       if (!h.zone) continue;
-      if (h.confidence < this.cfg.voteConf) continue; // low conf = ignore, never invent
+      if (h.confidence < this.cfg.voteConf) continue;
       const z = h.zone as ZoneKey;
       const list = byZone.get(z) ?? [];
       list.push(h);
@@ -199,94 +201,132 @@ export class YoloZoneIdentity {
 
     for (const { zone, rect: zoneRect } of presentZones) {
       const t = this.trackOf(zone);
-      const zh = byZone.get(zone) ?? [];
+      const zh = (byZone.get(zone) ?? []).filter((h) =>
+        bboxMostlyInZone(h.bbox, zoneRect),
+      );
 
-      // Best single observation this frame (highest conf), must sit inside zone
-      let best: YoloCardHit | null = null;
-      for (const h of zh) {
-        if (!bboxMostlyInZone(h.bbox, zoneRect)) continue;
-        if (!best || h.confidence > best.confidence) best = h;
-      }
+      // --- Match detections ↔ instances by IoU (multi-card) ---
+      const usedHits = new Set<number>();
+      const matched = new Set<string>();
 
-      const obs: FrameObs = best
-        ? { label: best.label, conf: best.confidence, bbox: { ...best.bbox } }
-        : { label: null, conf: 0, bbox: null };
-
-      t.window.push(obs);
-      if (t.window.length > this.cfg.windowSize) t.window.shift();
-
-      // Already confirmed cards stay until presence clearZone — misses don't invent/remove
-      if (t.confirmed.length) {
-        t.phase = 'STABLE';
-        // Additional physical card in same hand (exclude already confirmed labels)
-        const neu = this.tryConfirmNew(t, zone, sessionId);
-        if (neu) {
-          t.window = []; // fresh window for any further card
-          onUpdate(zone, this.view(zone), neu);
+      for (const inst of t.instances) {
+        let bestIdx = -1;
+        let bestIoU = 0;
+        for (let i = 0; i < zh.length; i++) {
+          if (usedHits.has(i)) continue;
+          const v = iou(inst.bbox, zh[i].bbox);
+          if (v > bestIoU) {
+            bestIoU = v;
+            bestIdx = i;
+          }
         }
-        continue;
-      }
-
-      // No confirmed card yet — evaluate window
-      const decision = this.decideFromWindow(t, new Set());
-      if (decision.kind === 'confirm') {
-        t.confirmed.push(decision.label);
-        t.phase = 'CONFIRMED';
-        t.window = []; // prevent immediate re-use / duplication noise
-        this.inject(sessionId, zone, decision.label, decision.conf, t);
-        onUpdate(zone, this.view(zone), decision.label);
-      } else if (decision.kind === 'identifying') {
-        if (t.phase !== 'IDENTIFYING') {
-          t.phase = 'IDENTIFYING';
-          onUpdate(zone, this.view(zone), null);
+        if (bestIdx >= 0 && bestIoU >= this.cfg.matchIoU) {
+          usedHits.add(bestIdx);
+          matched.add(inst.id);
+          const h = zh[bestIdx];
+          inst.bbox = { ...h.bbox };
+          inst.missStreak = 0;
+          this.pushObs(inst, {
+            label: h.label,
+            conf: h.confidence,
+            bbox: { ...h.bbox },
+          });
         } else {
-          t.phase = 'IDENTIFYING';
+          inst.missStreak += 1;
+          this.pushObs(inst, { label: null, conf: 0, bbox: null });
         }
-      } else if (decision.kind === 'unknown') {
-        if (t.phase !== 'UNKNOWN') {
-          t.phase = 'UNKNOWN';
-          onUpdate(zone, this.view(zone), null);
+      }
+
+      // New physical boxes → new card instances
+      for (let i = 0; i < zh.length; i++) {
+        if (usedHits.has(i)) continue;
+        const h = zh[i];
+        const id = `${zoneLabel(zone)}_CARD_${String(t.nextSeq++).padStart(3, '0')}`;
+        const inst: CardInstance = {
+          id,
+          bbox: { ...h.bbox },
+          window: [],
+          confirmedLabel: null,
+          injected: false,
+          missStreak: 0,
+        };
+        this.pushObs(inst, {
+          label: h.label,
+          conf: h.confidence,
+          bbox: { ...h.bbox },
+        });
+        t.instances.push(inst);
+        matched.add(inst.id);
+      }
+
+      // Drop vanished vision instances (game hand untouched)
+      t.instances = t.instances.filter(
+        (i) => i.missStreak < this.cfg.removeAfterMisses,
+      );
+
+      let confirmedNew: string | null = null;
+      let phaseChanged = false;
+
+      for (const inst of t.instances) {
+        if (inst.confirmedLabel) continue;
+        const decision = this.decideInstance(inst);
+        if (decision.kind === 'confirm') {
+          inst.confirmedLabel = decision.label;
+          if (!inst.injected) {
+            inst.injected = true;
+            this.inject(sessionId, zone, decision.label, decision.conf);
+            confirmedNew = decision.label;
+          }
+          t.phase = 'CONFIRMED';
+          phaseChanged = true;
+        } else if (decision.kind === 'unknown') {
+          if (t.phase !== 'UNKNOWN' && !t.instances.some((x) => x.confirmedLabel)) {
+            t.phase = 'UNKNOWN';
+            phaseChanged = true;
+          }
+        } else if (decision.kind === 'identifying') {
+          if (
+            t.phase !== 'IDENTIFYING' &&
+            t.phase !== 'CONFIRMED' &&
+            t.phase !== 'STABLE'
+          ) {
+            t.phase = 'IDENTIFYING';
+            phaseChanged = true;
+          }
         }
-      } else {
-        // empty window / only misses while presence says present
-        t.phase = 'IDENTIFYING';
+      }
+
+      if (t.instances.some((i) => i.confirmedLabel)) {
+        t.phase = confirmedNew ? 'CONFIRMED' : 'STABLE';
+      } else if (!t.instances.length) {
+        t.phase = 'EMPTY';
+      }
+
+      if (confirmedNew || phaseChanged) {
+        onUpdate(zone, this.view(zone), confirmedNew);
       }
     }
   }
 
-  private tryConfirmNew(
-    t: ZoneTrack,
-    zone: ZoneKey,
-    sessionId: string,
-  ): string | null {
-    const exclude = new Set(t.confirmed);
-    const decision = this.decideFromWindow(t, exclude);
-    if (decision.kind !== 'confirm') return null;
-    if (t.confirmed.includes(decision.label)) return null;
-    t.confirmed.push(decision.label);
-    this.inject(sessionId, zone, decision.label, decision.conf, t);
-    return decision.label;
+  private pushObs(inst: CardInstance, obs: FrameObs): void {
+    inst.window.push(obs);
+    if (inst.window.length > this.cfg.windowSize) inst.window.shift();
   }
 
-  private decideFromWindow(
-    t: ZoneTrack,
-    exclude: Set<string>,
+  private decideInstance(
+    inst: CardInstance,
   ):
     | { kind: 'confirm'; label: string; conf: number }
     | { kind: 'identifying' }
     | { kind: 'unknown' }
     | { kind: 'empty' } {
-    const hits = t.window.filter(
-      (o) =>
-        o.label &&
-        o.conf >= this.cfg.voteConf &&
-        !exclude.has(o.label),
+    const hits = inst.window.filter(
+      (o) => o.label && o.conf >= this.cfg.voteConf,
     );
     if (!hits.length) {
-      return t.window.length ? { kind: 'identifying' } : { kind: 'empty' };
+      return inst.window.length ? { kind: 'identifying' } : { kind: 'empty' };
     }
 
-    // Tally by label
     const scores = new Map<
       string,
       { n: number; confSum: number; confMax: number; bboxes: Rect[] }
@@ -309,14 +349,12 @@ export class YoloZoneIdentity {
     const ranked = [...scores.entries()].sort((a, b) => b[1].n - a[1].n);
     const [bestLabel, best] = ranked[0];
     const second = ranked[1]?.[1];
-
     const avgConf = best.confSum / best.n;
     const need =
       avgConf < this.cfg.mediumConfMax
         ? this.cfg.confirmHits + this.cfg.mediumExtraHits
         : this.cfg.confirmHits;
 
-    // Ambiguous: two labels competing → UNKNOWN / keep identifying, never pick
     if (second && second.n >= best.n - 1 && second.n >= 2) {
       return { kind: 'unknown' };
     }
@@ -324,37 +362,26 @@ export class YoloZoneIdentity {
       return { kind: 'identifying' };
     }
 
-    // Spatial stability: successive boxes for best label must overlap
     if (best.bboxes.length >= 2) {
-      let stable = true;
       for (let i = 1; i < best.bboxes.length; i++) {
         if (iou(best.bboxes[i - 1], best.bboxes[i]) < this.cfg.minIoU) {
-          stable = false;
-          break;
+          return { kind: 'identifying' };
         }
       }
-      if (!stable) return { kind: 'identifying' };
     }
 
-    // Not enough agreeing hits yet
     if (best.n < need) {
       return avgConf >= this.cfg.voteConf
         ? { kind: 'identifying' }
         : { kind: 'unknown' };
     }
 
-    // Confidence too low → UNKNOWN (never invent a bad card)
     if (avgConf < this.cfg.confirmConf && best.confMax < this.cfg.confirmConf) {
       return { kind: 'unknown' };
     }
 
-    // Last `need` observations of this label must be coherent (no flip-flop tail)
     const recentSame = [...hits].reverse().filter((o) => o.label === bestLabel);
     if (recentSame.length < need) return { kind: 'identifying' };
-    const lastNeed = recentSame.slice(0, need);
-    if (lastNeed.some((o) => o.conf < this.cfg.voteConf)) {
-      return { kind: 'identifying' };
-    }
 
     return {
       kind: 'confirm',
@@ -368,10 +395,7 @@ export class YoloZoneIdentity {
     zone: ZoneKey,
     label: string,
     conf: number,
-    t: ZoneTrack,
   ): void {
-    if (t.injected.has(label)) return; // no duplication
-    t.injected.add(label);
     const m = label.match(/^(10|[A2-9JQK])([SHDC])$/);
     if (!m) return;
     const suitMap = {
@@ -388,6 +412,13 @@ export class YoloZoneIdentity {
       'VISION',
     );
   }
+}
+
+function zoneLabel(z: ZoneKey): string {
+  if (z === 'DEALER') return 'BANK';
+  if (z === 'PLAYER_1') return 'P1';
+  if (z === 'PLAYER_2') return 'P2';
+  return 'P3';
 }
 
 function bboxMostlyInZone(box: Rect, zone: Rect): boolean {

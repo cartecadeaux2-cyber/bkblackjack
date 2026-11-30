@@ -130,6 +130,20 @@ export function DealerPage() {
               </p>
             </div>
 
+            {state?.phase === 'INITIAL_DEAL' && (
+              <div className="turn-banner">
+                <h2>DISTRIBUTION</h2>
+                <p style={{ margin: '0.35rem 0 0' }}>{state.message}</p>
+              </div>
+            )}
+
+            {state?.phase === 'DEALER_TURN' && (
+              <div className="turn-banner">
+                <h2>TOUR DE LA BANQUE</h2>
+                <p style={{ margin: '0.35rem 0 0' }}>{state.message}</p>
+              </div>
+            )}
+
             {state?.phase === 'PLAYER_TURN' && state.activeSeat && (
               <div className="turn-banner">
                 <h2>
