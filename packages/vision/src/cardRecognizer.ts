@@ -247,8 +247,20 @@ function findCardBlobQuad(img: ImageData): Point2D[] | null {
   ];
 }
 
+function makeImageData(w: number, h: number): ImageData {
+  const data = new Uint8ClampedArray(w * h * 4);
+  if (typeof ImageData !== 'undefined') {
+    try {
+      return new ImageData(data, w, h);
+    } catch {
+      /* fall through */
+    }
+  }
+  return { data, width: w, height: h, colorSpace: 'srgb' } as ImageData;
+}
+
 function resizeRgba(img: ImageData, tw: number, th: number): ImageData {
-  const out = new ImageData(tw, th);
+  const out = makeImageData(tw, th);
   for (let y = 0; y < th; y++) {
     for (let x = 0; x < tw; x++) {
       const sx = Math.min(img.width - 1, Math.floor((x / tw) * img.width));
