@@ -142,27 +142,23 @@ export function rotate90CW(img: ImageData): ImageData {
 }
 
 function isFaceDown(img: ImageData): boolean {
-  // Face-down backs: lower color chroma variance in corners, or overall blue/red wash
-  const { data, width, height } = img;
+  // Only mark HIDDEN when clearly a dark patterned back — be conservative.
+  const { data } = img;
   let sum = 0;
-  let sumSq = 0;
-  let chroma = 0;
-  const n = width * height;
-  for (let i = 0; i < data.length; i += 4) {
+  let dark = 0;
+  let n = 0;
+  for (let i = 0; i < data.length; i += 8) {
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
     const y = 0.299 * r + 0.587 * g + 0.114 * b;
     sum += y;
-    sumSq += y * y;
-    chroma += Math.max(r, g, b) - Math.min(r, g, b);
+    if (y < 90) dark++;
+    n++;
   }
   const mean = sum / n;
-  const variance = sumSq / n - mean * mean;
-  const avgChroma = chroma / n;
-  // White faces have high luminance + some ink; backs often patterned mid-luma
-  // Face-down if low ink contrast (uniform back) OR strong single-hue wash
-  return variance < 180 && avgChroma < 25;
+  // Face-down backs are typically dark overall; white faces are bright
+  return mean < 95 && dark / n > 0.55;
 }
 
 function extractIndexRoi(img: ImageData): ImageData | null {

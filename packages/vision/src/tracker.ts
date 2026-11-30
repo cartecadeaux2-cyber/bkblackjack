@@ -16,10 +16,10 @@ export interface TrackerOptions {
 }
 
 const DEFAULTS: TrackerOptions = {
-  iouThreshold: 0.25,
-  maxMissing: 12,
-  moveThresholdPx: 18,
-  stableFramesRequired: 4,
+  iouThreshold: 0.15,
+  maxMissing: 15,
+  moveThresholdPx: 40,
+  stableFramesRequired: 1,
 };
 
 /**
@@ -69,7 +69,7 @@ export class ObjectTracker {
       this.applyDetection(track, detections[p.di]);
     }
 
-    // Unmatched detections → new tracks
+    // Unmatched detections → new tracks (start as CANDIDATE for fast recognition)
     for (let di = 0; di < detections.length; di++) {
       if (matchedDet.has(di)) continue;
       const d = detections[di];
@@ -79,9 +79,9 @@ export class ObjectTracker {
         bbox: d.bbox,
         centroid: d.centroid,
         zone: d.zone,
-        status: 'MOVING',
+        status: 'CANDIDATE',
         age: 1,
-        stableFrames: 0,
+        stableFrames: 1,
         missingFrames: 0,
         velocity: { x: 0, y: 0 },
         lastKnownCard: null,

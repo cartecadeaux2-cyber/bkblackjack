@@ -195,6 +195,15 @@ export function CameraPage() {
         detections: result.metrics.detections,
         tracks: result.metrics.tracks,
       });
+      if (locked && result.cards.length > 0) {
+        const top = result.cards[0];
+        const tag = top.lastKnownCard
+          ? `${top.lastKnownCard.rank}${top.lastKnownCard.suit[0]}`
+          : top.status;
+        setDiag(
+          `Détecté: ${result.metrics.detections} · ${top.zone ?? '?'} ${tag}`,
+        );
+      }
 
       octx.clearRect(0, 0, w, h);
 

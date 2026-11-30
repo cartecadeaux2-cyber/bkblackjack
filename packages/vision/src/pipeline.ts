@@ -29,10 +29,10 @@ export interface PipelineConfig {
 }
 
 const DEFAULT_CFG: PipelineConfig = {
-  confirmVotes: 2,
-  confirmConfidence: 0.72,
+  confirmVotes: 1,
+  confirmConfidence: 0.55,
   targetProcessWidth: 480,
-  maxFrameBudgetMs: 35,
+  maxFrameBudgetMs: 45,
 };
 
 /**
@@ -44,18 +44,18 @@ export class VisionPipeline {
   private detector = new CardDetector();
   private markers = new MarkerDetector();
   private cardTracker = new ObjectTracker({
-    stableFramesRequired: 2,
-    moveThresholdPx: 22,
-    iouThreshold: 0.2,
-    maxMissing: 10,
+    stableFramesRequired: 1,
+    moveThresholdPx: 40,
+    iouThreshold: 0.15,
+    maxMissing: 15,
   });
   private markerTrackerRed = new ObjectTracker({
     stableFramesRequired: 2,
-    moveThresholdPx: 25,
+    moveThresholdPx: 35,
   });
   private markerTrackerBlue = new ObjectTracker({
     stableFramesRequired: 2,
-    moveThresholdPx: 25,
+    moveThresholdPx: 35,
   });
   private classifier = new CardClassifier();
   private cfg: PipelineConfig;
@@ -148,48 +148,33 @@ export class VisionPipeline {
 
     const cards = this.cardTracker.update(cardDets, 'CARD');
 
-    // Classify at most 3 tracks per frame (budget) — prefer new/candidate
+    // Classify up to 4 tracks/frame — include MOVING so jitter doesn't block recognition
     const toClassify = cards
-      .filter(
-        (t) =>
-          t.status !== 'MOVING' &&
-          t.zone &&
-          !t.zone.startsWith('BET_') &&
-          t.status !== 'CONFIRMED',
-      )
-      .slice(0, 3);
-
-    // Still refresh confirmed occasionally every 8 frames
-    if (this.frameIndex % 8 === 0) {
-      for (const t of cards) {
-        if (t.status === 'CONFIRMED' && toClassify.length < 3) toClassify.push(t);
-      }
-    }
+      .filter((t) => t.zone && !t.zone.startsWith('BET_'))
+      .sort((a, b) => {
+        const score = (t: (typeof cards)[0]) =>
+          t.status === 'CANDIDATE' ? 0 : t.status === 'MOVING' ? 1 : 2;
+        return score(a) - score(b);
+      })
+      .slice(0, 4);
 
     for (const track of toClassify) {
       if (!track.zone) continue;
 
       const warped = warpQuadToRect(
         frame,
-        track.bbox.w >= track.bbox.h
-          ? [
-              { x: track.bbox.x, y: track.bbox.y },
-              { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
-              { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
-              { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
-            ]
-          : [
-              { x: track.bbox.x, y: track.bbox.y },
-              { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
-              { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
-              { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
-            ],
-        96,
-        140,
+        [
+          { x: track.bbox.x, y: track.bbox.y },
+          { x: track.bbox.x + track.bbox.w, y: track.bbox.y },
+          { x: track.bbox.x + track.bbox.w, y: track.bbox.y + track.bbox.h },
+          { x: track.bbox.x, y: track.bbox.y + track.bbox.h },
+        ],
+        100,
+        150,
       );
 
       const cls = this.classifier.classify(warped);
-      const status = this.cardTracker.setClassification(
+      let status = this.cardTracker.setClassification(
         track.trackingId,
         cls.rank,
         cls.suit,
@@ -199,20 +184,33 @@ export class VisionPipeline {
         this.cfg.confirmConfidence,
       );
 
-      const emitKey = `${track.trackingId}:${status}:${cls.rank}:${cls.suit}`;
+      // Presence fallback: if we see a blob in a zone but rank is unsure,
+      // still surface NEEDS_CONFIRMATION so the UI/engine knows a card appeared.
+      if (
+        !cls.isFaceDown &&
+        (!cls.rank || !cls.suit) &&
+        status !== 'HIDDEN' &&
+        track.age >= 2
+      ) {
+        status = 'NEEDS_CONFIRMATION';
+      }
+
+      const emitKey = `${track.trackingId}:${status}:${cls.rank ?? 'u'}:${cls.suit ?? 'u'}`;
       if (
         (status === 'CONFIRMED' ||
           status === 'HIDDEN' ||
           status === 'NEEDS_CONFIRMATION') &&
         !this.emittedCards.has(emitKey)
       ) {
-        if (status === 'CONFIRMED') {
-          const idKey = `${track.trackingId}:CONFIRMED`;
-          if (this.emittedCards.has(idKey)) continue;
+        if (status === 'CONFIRMED' || status === 'NEEDS_CONFIRMATION') {
+          const idKey = `${track.trackingId}:EMITTED`;
+          if (this.emittedCards.has(idKey) && status === 'NEEDS_CONFIRMATION') {
+            // already announced presence — skip spam
+            if (!cls.rank) continue;
+          }
           this.emittedCards.add(idKey);
-        } else {
-          this.emittedCards.add(emitKey);
         }
+        this.emittedCards.add(emitKey);
 
         events.push({
           type: 'CARD_UPDATE',
