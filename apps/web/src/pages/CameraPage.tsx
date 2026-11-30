@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import type { ZoneId } from '@bk/shared';
+import type { GameState, ZoneId } from '@bk/shared';
 import {
   VisionPipeline,
   ZonePresenceTracker,
@@ -13,6 +13,19 @@ import { useSessionSocket } from '../hooks/useSessionSocket';
 import { type VisionZoneKey } from '../vision/visionApi';
 import { YoloZoneIdentity } from '../vision/yoloZoneIdentity';
 import { prettyCardCode } from '../vision/yoloCards';
+
+/** True when deal order expects the face-down banque hole card next. */
+function expectsDealerHole(state: GameState | null): boolean {
+  if (!state || state.phase !== 'INITIAL_DEAL') return false;
+  if (state.config.rules.holeCardMode !== 'hole_card') return false;
+  const n = state.players.length;
+  const totalSlots = n + 1;
+  const index = state.dealOrderIndex;
+  if (index >= totalSlots * 2) return false;
+  const pass = Math.floor(index / totalSlots);
+  const slot = index % totalSlots;
+  return pass === 1 && slot === n;
+}
 
 type ZoneKey = VisionZoneKey;
 /** Application state machine */
@@ -71,6 +84,17 @@ export function CameraPage() {
   const prevPresence = useRef<Partial<Record<ZoneKey, PresencePhase>>>({});
   /** UI lock: once PRESENT, never show EMPTY until tracker confirms ABSENT */
   const presenceLocked = useRef<Partial<Record<ZoneKey, boolean>>>({});
+  /** After new round: zone must go ABSENT before new cards may inject */
+  const awaitAbsentRef = useRef<Partial<Record<ZoneKey, boolean>>>({});
+  const lastRoundRef = useRef(0);
+  const gameStateRef = useRef<GameState | null>(null);
+  const holeWatchRef = useRef({
+    active: false,
+    baseBlob: 0,
+    baseScore: 0,
+    upFrames: 0,
+    done: false,
+  });
   const rafRef = useRef(0);
   const lastTapAt = useRef(0);
   const presenceLogRef = useRef<string[]>([]);
@@ -90,10 +114,26 @@ export function CameraPage() {
   const [yoloOk, setYoloOk] = useState(false);
   const [yoloEp, setYoloEp] = useState('');
 
-  const { connected, emitCalibration, emitMetrics, emitDealer } = useSessionSocket(
-    sessionId.toUpperCase(),
-    'CAMERA',
-  );
+  const { connected, state: gameState, emitCalibration, emitMetrics, emitDealer, emitCard } =
+    useSessionSocket(sessionId.toUpperCase(), 'CAMERA');
+
+  useEffect(() => {
+    gameStateRef.current = gameState;
+  }, [gameState]);
+
+  useEffect(() => {
+    yoloIdRef.current.onHiddenHole = (trackingId: string) => {
+      emitCard({
+        zone: 'DEALER',
+        status: 'HIDDEN',
+        confidence: 1,
+        trackingId,
+      });
+    };
+    return () => {
+      yoloIdRef.current.onHiddenHole = null;
+    };
+  }, [emitCard]);
 
   const currentZone = ZONE_ORDER[stepIndex] as ZoneKey | undefined;
   const allZonesReady = ZONE_ORDER.every((z) => zones[z]);
@@ -268,23 +308,52 @@ export function CameraPage() {
     }
   }, [zones, emitCalibration, sessionId]);
 
-  const startGame = useCallback(() => {
-    if (appPhase !== 'READY' && appPhase !== 'LOCKED') return;
+  const resetVisualRound = useCallback(() => {
     yoloIdRef.current.clearAll();
     prevPresence.current = {};
     presenceLocked.current = {};
     presenceLogRef.current = [];
     setPresenceLog([]);
-    // Mandatory: all zones EMPTY at game start (no false CARD_PRESENT)
+    holeWatchRef.current = {
+      active: false,
+      baseBlob: 0,
+      baseScore: 0,
+      upFrames: 0,
+      done: false,
+    };
+    const gate: Partial<Record<ZoneKey, boolean>> = {};
     const emptyUi: Partial<Record<ZoneKey, ZoneUi>> = {};
     for (const z of ZONE_ORDER) {
+      gate[z] = true;
       emptyUi[z] = { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' };
     }
+    awaitAbsentRef.current = gate;
     setZoneUi(emptyUi);
-    setAppPhase('GAME_RUNNING');
     setDiag('● PARTIE EN COURS');
+  }, []);
+
+  // New manche from croupier (NEXT_ROUND / START_ROUND) → clear camera visuals
+  useEffect(() => {
+    if (!gameState) return;
+    const rn = gameState.roundNumber;
+    if (rn > 0 && rn !== lastRoundRef.current) {
+      const prev = lastRoundRef.current;
+      lastRoundRef.current = rn;
+      if (prev > 0 || gameState.phase === 'INITIAL_DEAL') {
+        resetVisualRound();
+        if (phaseRef.current === 'READY' || phaseRef.current === 'LOCKED') {
+          setAppPhase('GAME_RUNNING');
+        }
+      }
+    }
+  }, [gameState, resetVisualRound]);
+
+  const startGame = useCallback(() => {
+    if (appPhase !== 'READY' && appPhase !== 'LOCKED') return;
+    resetVisualRound();
+    setAppPhase('GAME_RUNNING');
     emitDealer('START_ROUND');
-  }, [appPhase, emitDealer]);
+  }, [appPhase, emitDealer, resetVisualRound]);
 
   const pushPresenceLog = useCallback((line: string) => {
     presenceLogRef.current = [line, ...presenceLogRef.current].slice(0, 24);
@@ -423,6 +492,10 @@ export function CameraPage() {
         for (const snap of snaps) {
           const key = snap.zone as ZoneKey;
           if (!ZONE_ORDER.includes(key)) continue;
+          // New round gate: already-empty zones arm immediately
+          if (awaitAbsentRef.current[key] && snap.phase === 'ABSENT') {
+            awaitAbsentRef.current[key] = false;
+          }
           const prev = prevPresence.current[key];
           if (prev !== snap.phase) {
             prevPresence.current[key] = snap.phase;
@@ -435,11 +508,12 @@ export function CameraPage() {
           }
         }
 
-        // YOLO on PRESENT zones only (async, never blocks RAF / presence)
+        // YOLO on PRESENT zones only — skip zones waiting for clear after new round
         const presentForYolo: Array<{ zone: ZoneKey; rect: Rect }> = [];
         for (const snap of snaps) {
           const key = snap.zone as ZoneKey;
           if (!ZONE_ORDER.includes(key)) continue;
+          if (awaitAbsentRef.current[key]) continue;
           if (
             (snap.phase === 'PRESENT' || snap.phase === 'REMOVING') &&
             zmap[key]
@@ -447,6 +521,7 @@ export function CameraPage() {
             presentForYolo.push({ zone: key, rect: zmap[key]! });
           }
         }
+        const holeExpected = expectsDealerHole(gameStateRef.current);
         if (presentForYolo.length && yoloIdRef.current.ready) {
           const allCalibrated: Array<{ zone: ZoneKey; rect: Rect }> = [];
           for (const key of ZONE_ORDER) {
@@ -458,7 +533,63 @@ export function CameraPage() {
             sessionId,
             onYoloCard,
             allCalibrated,
+            holeExpected,
           );
+        }
+
+        // BANQUE hole face-down: presence grows vs snapshot when hole is expected
+        const dealerSnap = snaps.find((s) => s.zone === 'DEALER');
+        const hw = holeWatchRef.current;
+        if (
+          holeExpected &&
+          !hw.done &&
+          !yoloIdRef.current.hasDealerHiddenHole() &&
+          !awaitAbsentRef.current.DEALER
+        ) {
+          if (!hw.active) {
+            holeWatchRef.current = {
+              active: true,
+              baseBlob: dealerSnap?.blobFrac ?? 0,
+              baseScore: dealerSnap?.score ?? 0,
+              upFrames: 0,
+              done: false,
+            };
+          } else if (dealerSnap?.present) {
+            const blobUp =
+              (dealerSnap.blobFrac ?? 0) >= hw.baseBlob + 0.05;
+            const scoreUp = (dealerSnap.score ?? 0) >= hw.baseScore + 6;
+            if (blobUp || scoreUp) hw.upFrames += 1;
+            else hw.upFrames = Math.max(0, hw.upFrames - 1);
+            if (hw.upFrames >= 5) {
+              const view = yoloIdRef.current.markDealerHiddenHole();
+              emitCard({
+                zone: 'DEALER',
+                status: 'HIDDEN',
+                confidence: 1,
+                trackingId: `BANK_HOLE_${lastRoundRef.current}`,
+              });
+              holeWatchRef.current.done = true;
+              setZoneUi((p) => ({
+                ...p,
+                DEALER: {
+                  phase: 'PRESENT',
+                  label: 'CARD PRESENT',
+                  cards: view.display,
+                },
+              }));
+              logIdentity('DEALER', 'CONFIRMED ??');
+            }
+          }
+        } else if (!holeExpected) {
+          holeWatchRef.current.active = false;
+          holeWatchRef.current.upFrames = 0;
+          if (
+            gameStateRef.current?.dealer.cards.some(
+              (c) => 'hidden' in c && c.hidden,
+            )
+          ) {
+            holeWatchRef.current.done = true;
+          }
         }
 
         if (changes.length) {
@@ -467,6 +598,7 @@ export function CameraPage() {
             for (const { key, presence } of changes) {
               const cur = next[key];
               if (presence === 'ABSENT') {
+                awaitAbsentRef.current[key] = false;
                 if (presenceLocked.current[key] && cur?.label === 'CARD PRESENT') {
                   continue;
                 }
@@ -528,6 +660,7 @@ export function CameraPage() {
               presence === 'ABSENT' &&
               (prev === 'PRESENT' || prev === 'REMOVING')
             ) {
+              awaitAbsentRef.current[key] = false;
               presenceLocked.current[key] = false;
               void onLocalClear(key);
             }
@@ -572,6 +705,8 @@ export function CameraPage() {
     onLocalClear,
     onYoloCard,
     logPresence,
+    logIdentity,
+    emitCard,
     sessionId,
     emitMetrics,
     fps,
@@ -784,12 +919,7 @@ export function CameraPage() {
           <button
             className="btn"
             onClick={() => {
-              yoloIdRef.current.clearAll();
-              prevPresence.current = {};
-              presenceLocked.current = {};
-              presenceLogRef.current = [];
-              setPresenceLog([]);
-              setZoneUi({});
+              resetVisualRound();
               setAppPhase('READY');
               setDiag('READY — manche suivante (zones conservées)');
               emitDealer('NEXT_ROUND');

@@ -503,16 +503,7 @@ io.on('connection', (socket) => {
       if (payload.status === 'MOVING' || payload.status === 'CANDIDATE') {
         return;
       }
-      if (payload.status === 'NEEDS_CONFIRMATION' || !payload.rank || !payload.suit) {
-        io.to(room(session.id)).emit('CARD_NEEDS_CONFIRMATION', {
-          eventId: createEventId(),
-          timestamp: Date.now(),
-          sessionId: session.id,
-          type: 'CARD_NEEDS_CONFIRMATION',
-          payload,
-        });
-        return;
-      }
+      // Face-down hole card: presence only — no rank required (must run before rank check)
       if (payload.status === 'HIDDEN') {
         const result = processor.handleCard(session, payload as never);
         if ('ignored' in result && result.ignored && 'reason' in result) {
@@ -526,6 +517,16 @@ io.on('connection', (socket) => {
           });
         }
         broadcastState(session.id);
+        return;
+      }
+      if (payload.status === 'NEEDS_CONFIRMATION' || !payload.rank || !payload.suit) {
+        io.to(room(session.id)).emit('CARD_NEEDS_CONFIRMATION', {
+          eventId: createEventId(),
+          timestamp: Date.now(),
+          sessionId: session.id,
+          type: 'CARD_NEEDS_CONFIRMATION',
+          payload,
+        });
         return;
       }
       addDetectedCard(

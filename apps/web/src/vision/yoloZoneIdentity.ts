@@ -36,6 +36,8 @@ interface CardInstance {
   window: FrameObs[];
   /** Locked forever once confirmed — never reclassified from a single frame */
   confirmedLabel: string | null;
+  /** DEALER hole: present but face-down — shows as ?? , never invents rank */
+  faceDown: boolean;
   injected: boolean;
   missStreak: number;
 }
@@ -95,6 +97,8 @@ export class YoloZoneIdentity {
   private tracks = new Map<ZoneKey, ZoneTrack>();
   private zoneRects = new Map<ZoneKey, Rect>();
   private lastInferMs = 0;
+  /** Camera wires emitCard(HIDDEN) here — DEALER hole only */
+  onHiddenHole: ((trackingId: string) => void) | null = null;
 
   constructor(cfg: Partial<YoloIdentityConfig> = {}) {
     this.cfg = { ...DEFAULTS, ...cfg };
@@ -133,20 +137,25 @@ export class YoloZoneIdentity {
     if (!t || !t.instances.length) {
       return { phase: 'EMPTY', display: '…', codes: [] };
     }
-    // Confirmed cards stay visible even while temporarily occluded
+    // Confirmed / face-down cards stay visible even while temporarily occluded
     const live = t.instances.filter(
       (i) =>
         i.confirmedLabel ||
+        i.faceDown ||
         i.injected ||
         i.missStreak < this.cfg.removeAfterMisses,
     );
-    const codes = live
-      .filter((i) => i.confirmedLabel)
-      .map((i) => i.confirmedLabel!);
+    const codes: string[] = [];
+    for (const i of live) {
+      if (i.faceDown) codes.push('??');
+      else if (i.confirmedLabel) codes.push(i.confirmedLabel);
+    }
     if (codes.length) {
       return {
         phase: t.phase === 'CONFIRMED' ? 'CONFIRMED' : 'STABLE',
-        display: codes.map(prettyCardCode).join(' '),
+        display: codes
+          .map((c) => (c === '??' ? '??' : prettyCardCode(c)))
+          .join(' '),
         codes,
       };
     }
@@ -179,14 +188,46 @@ export class YoloZoneIdentity {
     ) => void,
     /** All calibrated zones — used for center→zone ownership (anti P1→P2 steal) */
     allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
+    /** When true, DEALER may confirm a second unlabeled card as face-down hole (??) */
+    allowDealerHole?: boolean,
   ): void {
     if (this.busy || !this.model.ready || !presentZones.length) return;
     this.busy = true;
-    void this.run(frame, presentZones, sessionId, onUpdate, allZones).finally(
-      () => {
-        this.busy = false;
-      },
-    );
+    void this.run(
+      frame,
+      presentZones,
+      sessionId,
+      onUpdate,
+      allZones,
+      allowDealerHole === true,
+    ).finally(() => {
+      this.busy = false;
+    });
+  }
+
+  /** Presence-only hole: card present, face down, rank unknown → ?? */
+  markDealerHiddenHole(): ZoneIdentityView {
+    const t = this.trackOf('DEALER');
+    if (!t.instances.some((i) => i.faceDown)) {
+      const id = `${zoneLabel('DEALER')}_CARD_${String(t.nextSeq++).padStart(3, '0')}`;
+      t.instances.push({
+        id,
+        ownerZone: 'DEALER',
+        bbox: { x: 0, y: 0, w: 1, h: 1 },
+        window: [],
+        confirmedLabel: null,
+        faceDown: true,
+        injected: true,
+        missStreak: 0,
+      });
+      t.phase = 'STABLE';
+    }
+    return this.view('DEALER');
+  }
+
+  hasDealerHiddenHole(): boolean {
+    const t = this.tracks.get('DEALER');
+    return !!t?.instances.some((i) => i.faceDown && i.injected);
   }
 
   private trackOf(zone: ZoneKey): ZoneTrack {
@@ -284,6 +325,7 @@ export class YoloZoneIdentity {
       confirmedNew: string | null,
     ) => void,
     allZones?: Array<{ zone: ZoneKey; rect: Rect }>,
+    allowDealerHole = false,
   ): Promise<void> {
     this.rememberRects(presentZones, allZones);
 
@@ -419,6 +461,7 @@ export class YoloZoneIdentity {
           bbox: { ...h.bbox },
           window: [],
           confirmedLabel: null,
+          faceDown: false,
           injected: false,
           missStreak: 0,
         };
@@ -449,8 +492,8 @@ export class YoloZoneIdentity {
       if (vanished.length) phaseChanged = true;
 
       for (const inst of t.instances) {
-        // Never re-decide a confirmed card (anti 8♠→9♠ flicker)
-        if (inst.confirmedLabel) continue;
+        // Never re-decide a confirmed / face-down card
+        if (inst.confirmedLabel || inst.faceDown) continue;
         const decision = this.decideInstance(inst);
         if (decision.kind === 'confirm') {
           inst.confirmedLabel = decision.label;
@@ -467,10 +510,30 @@ export class YoloZoneIdentity {
           }
           t.phase = 'CONFIRMED';
           phaseChanged = true;
+        } else if (
+          allowDealerHole &&
+          zone === 'DEALER' &&
+          t.instances.some((x) => x.confirmedLabel) &&
+          !t.instances.some((x) => x.faceDown) &&
+          inst.missStreak === 0 &&
+          inst.window.length >= this.cfg.confirmHits + 2
+        ) {
+          // Second banque card present but no stable rank → face-down hole (??)
+          const labeled = inst.window.filter(
+            (o) => o.label && o.conf >= this.cfg.voteConf,
+          ).length;
+          if (labeled <= 1) {
+            inst.faceDown = true;
+            inst.injected = true;
+            confirmedNew = '??';
+            t.phase = 'STABLE';
+            phaseChanged = true;
+            this.injectHidden(sessionId, inst.id);
+          }
         } else if (decision.kind === 'unknown') {
           if (
             t.phase !== 'UNKNOWN' &&
-            !t.instances.some((x) => x.confirmedLabel)
+            !t.instances.some((x) => x.confirmedLabel || x.faceDown)
           ) {
             t.phase = 'UNKNOWN';
             phaseChanged = true;
@@ -487,7 +550,7 @@ export class YoloZoneIdentity {
         }
       }
 
-      if (t.instances.some((i) => i.confirmedLabel)) {
+      if (t.instances.some((i) => i.confirmedLabel || i.faceDown)) {
         t.phase = confirmedNew ? 'CONFIRMED' : 'STABLE';
       } else if (!t.instances.length) {
         t.phase = 'EMPTY';
@@ -600,6 +663,9 @@ export class YoloZoneIdentity {
     );
   }
 
+  private injectHidden(_sessionId: string, trackingId: string): void {
+    this.onHiddenHole?.(trackingId);
+  }
 }
 
 function parseCode(
