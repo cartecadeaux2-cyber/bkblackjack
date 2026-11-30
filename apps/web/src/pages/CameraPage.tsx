@@ -69,10 +69,9 @@ export function CameraPage() {
   const pipelineRef = useRef<VisionPipeline | null>(null);
   const presenceRef = useRef(
     new ZonePresenceTracker({
-      enterScore: 8,
-      exitScore: 5,
-      confirmFrames: 3,
-      clearFrames: 4,
+      borderInsetFrac: 0.12,
+      confirmFrames: 5,
+      clearFrames: 5,
     }),
   );
   const zonesRef = useRef<Partial<Record<ZoneKey, Rect>>>({});
@@ -247,7 +246,13 @@ export function CameraPage() {
     idRequested.current = {};
     lastIdLuma.current = {};
     prevPresence.current = {};
-    setZoneUi({});
+    {
+      const emptyUi: Partial<Record<ZoneKey, ZoneUi>> = {};
+      for (const z of ZONE_ORDER) {
+        emptyUi[z] = { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' };
+      }
+      setZoneUi(emptyUi);
+    }
     setAppPhase('READY');
     setDiag('READY TO PLAY — appuie sur DÉMARRER');
     emitCalibration({
@@ -274,6 +279,13 @@ export function CameraPage() {
     idRequested.current = {};
     lastIdLuma.current = {};
     prevPresence.current = {};
+    // Mandatory: all zones EMPTY at game start (no false CARD_PRESENT)
+    const emptyUi: Partial<Record<ZoneKey, ZoneUi>> = {};
+    for (const z of ZONE_ORDER) {
+      emptyUi[z] = { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' };
+    }
+    setZoneUi(emptyUi);
+    setAnalyzing(null);
     setAppPhase('GAME_RUNNING');
     setDiag('● PARTIE EN COURS');
     emitDealer('START_ROUND');
@@ -286,12 +298,13 @@ export function CameraPage() {
       const rect = zonesRef.current[zone];
       if (!canvas || !rect) return;
       if (quotaRef.current) {
+        // Real card present, but ID unavailable — never invent a rank
         setZoneUi((p) => ({
           ...p,
           [zone]: {
             phase: 'PRESENT',
             label: 'CARD PRESENT',
-            cards: 'IDENTITY_UNKNOWN',
+            cards: 'IDENTITY_UNAVAILABLE',
           },
         }));
         return;
@@ -402,7 +415,7 @@ export function CameraPage() {
       abortRef.current[zone]?.abort();
       setZoneUi((p) => ({
         ...p,
-        [zone]: { phase: 'ABSENT', label: 'WAITING', cards: '—' },
+        [zone]: { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' },
       }));
       if (phaseRef.current === 'GAME_RUNNING') {
         try {
@@ -467,10 +480,8 @@ export function CameraPage() {
 
       const zmap = zonesRef.current;
 
-      if (
-        (phase === 'READY' || phase === 'GAME_RUNNING') &&
-        presenceRef.current.hasBaselines()
-      ) {
+      // Presence only in GAME_RUNNING — READY stays EMPTY until a real card
+      if (phase === 'GAME_RUNNING' && presenceRef.current.hasBaselines()) {
         const frame = ctx.getImageData(0, 0, w, h);
         const snaps = presenceRef.current.update(frame);
         const changes: Array<{
@@ -521,27 +532,30 @@ export function CameraPage() {
             for (const { key, presence } of changes) {
               const cur = next[key];
               if (presence === 'ABSENT') {
-                next[key] = { phase: 'ABSENT', label: 'WAITING', cards: '—' };
+                next[key] = { phase: 'ABSENT', label: 'EMPTY', cards: 'EMPTY' };
               } else if (presence === 'CANDIDATE') {
                 next[key] = {
                   phase: 'CANDIDATE',
-                  label: 'CARD CANDIDATE',
-                  cards: cur?.cards && cur.cards !== '—' ? cur.cards : '…',
+                  label: 'CARD_CANDIDATE',
+                  cards: '…',
                 };
               } else if (presence === 'PRESENT') {
                 next[key] = {
                   phase: 'PRESENT',
                   label: 'CARD PRESENT',
                   cards:
-                    cur?.cards && cur.cards !== '—' && cur.cards !== '…'
+                    cur?.cards &&
+                    cur.cards !== 'EMPTY' &&
+                    cur.cards !== '—' &&
+                    cur.cards !== '…'
                       ? cur.cards
                       : '…',
                 };
               } else if (presence === 'REMOVING') {
                 next[key] = {
                   phase: 'REMOVING',
-                  label: 'REMOVING',
-                  cards: cur?.cards || '…',
+                  label: 'CARD_REMOVAL_CANDIDATE',
+                  cards: cur?.cards && cur.cards !== 'EMPTY' ? cur.cards : '…',
                 };
               }
             }
@@ -734,10 +748,14 @@ export function CameraPage() {
             >
               <div className="presence-title">{ZONE_LABEL[key]}</div>
               <div className="presence-state">
-                {busy ? '…' : u?.cards && u.cards !== '—' ? u.cards : 'WAITING'}
+                {busy
+                  ? 'IDENTIFYING'
+                  : u?.cards && u.cards !== 'EMPTY'
+                    ? u.cards
+                    : 'EMPTY'}
               </div>
               <div className="presence-meta">
-                {busy ? 'ANALYSING' : u?.label || 'WAITING'}
+                {busy ? 'IDENTIFYING' : u?.label || 'EMPTY'}
               </div>
             </div>
           );

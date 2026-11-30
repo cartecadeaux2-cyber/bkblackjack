@@ -21,49 +21,86 @@ function makeFrame(
 }
 
 describe('ZonePresenceTracker', () => {
-  it('goes ABSENT → PRESENT when a card appears, then back to ABSENT', () => {
-    const W = 200;
-    const H = 160;
-    const rect = { x: 40, y: 30, w: 120, h: 100 };
+  it('stays ABSENT on empty felt (no false CARD_PRESENT)', () => {
+    const W = 240;
+    const H = 200;
+    const rect = { x: 20, y: 20, w: 200, h: 160 };
+    // Felt with faint markings / noise — must NOT trigger card
+    const empty = makeFrame(W, H, (x, y) => {
+      const n = ((x * 13 + y * 7) % 5) - 2;
+      return [28 + n, 95 + n, 42 + n];
+    });
+    // Slight global brightness drift
+    const brighter = makeFrame(W, H, (x, y) => {
+      const n = ((x * 13 + y * 7) % 5) - 2;
+      return [36 + n, 103 + n, 50 + n];
+    });
+
+    const tracker = new ZonePresenceTracker({ confirmFrames: 4, clearFrames: 4 });
+    expect(tracker.captureBaselines(empty, [{ zone: 'PLAYER_1', rect }])).toBe(1);
+
+    for (let i = 0; i < 10; i++) {
+      const s = tracker.update(i % 2 === 0 ? empty : brighter);
+      expect(s[0].present).toBe(false);
+      expect(s[0].phase).toBe('ABSENT');
+    }
+  });
+
+  it('goes ABSENT → PRESENT for a real card-sized blob, then back', () => {
+    const W = 240;
+    const H = 200;
+    const rect = { x: 20, y: 20, w: 200, h: 160 };
     const empty = makeFrame(W, H, () => [25, 90, 40]);
+    // Card-like bright rectangle inside the INNER ROI (outside 12% border)
     const withCard = makeFrame(W, H, (x, y) => {
-      if (x >= 55 && x < 145 && y >= 40 && y < 120) return [235, 235, 230];
+      if (x >= 70 && x < 170 && y >= 55 && y < 155) return [240, 238, 232];
       return [25, 90, 40];
     });
 
     const tracker = new ZonePresenceTracker({
-      enterScore: 10,
-      exitScore: 6,
-      confirmFrames: 3,
-      clearFrames: 3,
+      confirmFrames: 4,
+      clearFrames: 4,
     });
-    expect(
-      tracker.captureBaselines(empty, [{ zone: 'PLAYER_1', rect }]),
-    ).toBe(1);
+    expect(tracker.captureBaselines(empty, [{ zone: 'PLAYER_1', rect }])).toBe(1);
 
-    // empty → stay ABSENT
-    for (let i = 0; i < 3; i++) {
-      const s = tracker.update(empty);
-      expect(s[0].present).toBe(false);
-      expect(s[0].phase).toBe('ABSENT');
+    for (let i = 0; i < 4; i++) {
+      expect(tracker.update(empty)[0].present).toBe(false);
     }
 
-    // place card → CANDIDATE then PRESENT
     let present = false;
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 8; i++) {
       const s = tracker.update(withCard);
       if (s[0].present) present = true;
     }
     expect(present).toBe(true);
     expect(tracker.getSnapshots()[0].phase).toBe('PRESENT');
-    expect(tracker.getSnapshots()[0].score).toBeGreaterThan(10);
 
-    // remove card → ABSENT
     let absent = false;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       const s = tracker.update(empty);
-      if (s[0].phase === 'ABSENT' && !s[0].present) absent = true;
+      if (s[0].phase === 'ABSENT') absent = true;
     }
     expect(absent).toBe(true);
+  });
+
+  it('rejects thin border-like changes', () => {
+    const W = 240;
+    const H = 200;
+    const rect = { x: 20, y: 20, w: 200, h: 160 };
+    const empty = makeFrame(W, H, () => [25, 90, 40]);
+    // Only a thin stroke near the outer edge (overlay-like)
+    const border = makeFrame(W, H, (x, y) => {
+      if (x >= 20 && x < 24 && y >= 20 && y < 180) return [212, 181, 106];
+      if (y >= 20 && y < 24 && x >= 20 && x < 220) return [212, 181, 106];
+      return [25, 90, 40];
+    });
+
+    const tracker = new ZonePresenceTracker({ confirmFrames: 3 });
+    tracker.captureBaselines(empty, [{ zone: 'DEALER', rect }]);
+    for (let i = 0; i < 8; i++) {
+      const s = tracker.update(border);
+      expect(s[0].present).toBe(false);
+      expect(s[0].phase).not.toBe('PRESENT');
+    }
   });
 });
