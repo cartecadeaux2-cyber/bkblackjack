@@ -44,6 +44,31 @@ app.use(express.json({ limit: '1mb' }));
 const store = new SessionStore();
 const processor = new EventProcessor(store);
 
+/** Prefer request host so QR matches the site the dealer opened (Render). */
+function resolvePublicWebUrl(req: express.Request): string {
+  const fromEnv = process.env.PUBLIC_WEB_URL?.replace(/\/$/, '');
+  const originHeader = req.get('origin')?.replace(/\/$/, '');
+  const referer = req.get('referer');
+  let fromReferer: string | undefined;
+  if (referer) {
+    try {
+      fromReferer = new URL(referer).origin;
+    } catch {
+      fromReferer = undefined;
+    }
+  }
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  const fromHost = host ? `${proto}://${host}` : undefined;
+
+  // Prefer same-host as the API when dealer UI is served from Render.
+  if (fromHost && !fromHost.includes('localhost')) return fromHost;
+  if (originHeader && !originHeader.includes('localhost')) return originHeader;
+  if (fromReferer && !fromReferer.includes('localhost')) return fromReferer;
+  if (fromEnv) return fromEnv;
+  return fromHost || 'http://localhost:5173';
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'bkblackjack', ts: Date.now() });
 });
@@ -55,7 +80,7 @@ app.post('/api/sessions', (req, res) => {
     return;
   }
   const session = store.create(body);
-  const publicUrl = process.env.PUBLIC_WEB_URL || 'http://localhost:5173';
+  const publicUrl = resolvePublicWebUrl(req);
   res.json({
     sessionId: session.id,
     config: session.config,

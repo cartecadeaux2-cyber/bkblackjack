@@ -15,11 +15,11 @@ services:
       - key: VITE_WS_URL
         value: ""
       - key: VITE_PUBLIC_WEB_URL
-        value: https://timely-hummingbird-0f139a.netlify.app
+        value: https://bkblackjack-api.onrender.com
       - key: FRONTEND_ORIGIN
-        value: https://timely-hummingbird-0f139a.netlify.app
+        value: https://bkblackjack-api.onrender.com
       - key: PUBLIC_WEB_URL
-        value: https://timely-hummingbird-0f139a.netlify.app
+        value: https://bkblackjack-api.onrender.com
       - key: DATA_DIR
         value: ./data
 

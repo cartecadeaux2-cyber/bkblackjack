@@ -13,19 +13,16 @@ export function DealerPage() {
   const [sessionId, setSessionId] = useState<string | null>(
     () => localStorage.getItem('bk_session') || null,
   );
-  const [cameraUrl, setCameraUrl] = useState(
-    () => localStorage.getItem('bk_camera_url') || '',
-  );
   const [creating, setCreating] = useState(false);
 
   const { connected, state, cameraStatus, lastError, clearError, emitDealer } =
     useSessionSocket(sessionId, 'DEALER');
 
+  // Always use current origin so QR never points to an old Netlify URL.
   const cameraLink = useMemo(() => {
-    if (cameraUrl) return cameraUrl;
-    if (sessionId) return `${CONFIG.publicWebUrl}/camera/${sessionId}`;
-    return '';
-  }, [cameraUrl, sessionId]);
+    if (!sessionId) return '';
+    return `${window.location.origin}/camera/${sessionId}`;
+  }, [sessionId]);
 
   async function createSession() {
     setCreating(true);
@@ -46,9 +43,8 @@ export function DealerPage() {
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
       setSessionId(data.sessionId);
-      setCameraUrl(data.cameraUrl);
       localStorage.setItem('bk_session', data.sessionId);
-      localStorage.setItem('bk_camera_url', data.cameraUrl);
+      localStorage.removeItem('bk_camera_url');
     } catch (e) {
       alert(`Création session échouée: ${e}`);
     } finally {
